@@ -1,4 +1,4 @@
-import { Bot, InlineKeyboard, InputFile } from 'grammy';
+import { Bot, type Context, InlineKeyboard, InputFile } from 'grammy';
 import {
   type BillCategory,
   type TypedSupabaseClient,
@@ -9,11 +9,14 @@ import {
 } from '@secretaria/shared';
 import type { GoogleDriveService } from '../services/drive.js';
 import {
+  type ExtractedReceiptData,
   parseImageReceiptWithGemini,
   parsePdfReceipt,
 } from '../services/receipt-parser.js';
 import {
+  type AttachmentReconciliationOption,
   type OpenCycleCandidate,
+  buildAttachmentReconciliationOptions,
   evaluateReceiptReconciliation,
   getCurrentAndPreviousReferenceMonths,
 } from '../services/reconciliation.js';
@@ -52,7 +55,84 @@ interface PendingFileAttachment {
   mimeType: string;
   extension: string;
   extractedAmountCents: number | null;
+  extractedDate: string | null;
+  beneficiaryHint: string | null;
+  activeKind: 'FATURA' | 'COMPROVANTE';
+  options: AttachmentReconciliationOption[];
   createdAt: number;
+}
+
+/**
+ * Escapes special characters for Telegram legacy `Markdown` parse_mode (`_`, `*`, `` ` ``, `[`).
+ */
+export function escapeTelegramMarkdown(text: string): string {
+  return text.replace(/([_*`\[])/g, '\\$1');
+}
+
+async function replySafeMarkdown(
+  ctx: Context,
+  text: string,
+  extra?: Parameters<Context['reply']>[1]
+): Promise<ReturnType<Context['reply']>> {
+  try {
+    return await ctx.reply(text, { ...extra, parse_mode: 'Markdown' });
+  } catch (err) {
+    logger.warn(
+      { err: err instanceof Error ? err.message : String(err) },
+      'Falha ao enviar mensagem em Markdown no Telegram; reenviando em texto simples'
+    );
+    return await ctx.reply(text, extra);
+  }
+}
+
+async function editMessageSafeMarkdown(
+  ctx: Context,
+  text: string,
+  extra?: Parameters<Context['editMessageText']>[1]
+): Promise<ReturnType<Context['editMessageText']>> {
+  try {
+    return await ctx.editMessageText(text, { ...extra, parse_mode: 'Markdown' });
+  } catch (err) {
+    logger.warn(
+      { err: err instanceof Error ? err.message : String(err) },
+      'Falha ao editar mensagem em Markdown no Telegram; reenviando em texto simples'
+    );
+    return await ctx.editMessageText(text, extra);
+  }
+}
+
+/**
+ * Builds an InlineKeyboard for attachment reconciliation where every `callback_data`
+ * is strictly <= 64 bytes (`rc:<cacheId>:<idx|t|x>`), avoiding Telegram's `BUTTON_DATA_INVALID`.
+ */
+export function buildReconciliationKeyboard(
+  cacheId: string,
+  options: AttachmentReconciliationOption[],
+  activeKind: 'FATURA' | 'COMPROVANTE'
+): InlineKeyboard {
+  const keyboard = new InlineKeyboard();
+  const actionLabel =
+    activeKind === 'FATURA' ? '📄 Salvar Fatura' : '🧾 Conciliar Pago';
+
+  options.forEach((opt, idx) => {
+    const amountSuffix =
+      opt.amountCents !== null ? ` - ${formatCentsToBrl(opt.amountCents)}` : '';
+    keyboard
+      .text(
+        `${actionLabel}: ${opt.providerName} (${opt.referenceMonth}${amountSuffix})`,
+        `rc:${cacheId}:${idx}`
+      )
+      .row();
+  });
+
+  const toggleTargetLabel =
+    activeKind === 'FATURA' ? '🧾 Conciliar Pago' : '📄 Salvar Fatura';
+  keyboard
+    .text(`🔄 Trocar para: ${toggleTargetLabel}`, `rc:${cacheId}:t`)
+    .row();
+  keyboard.text('❌ Cancelar', `rc:${cacheId}:x`);
+
+  return keyboard;
 }
 
 /**
@@ -575,18 +655,15 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
       let fileId: string;
       let mimeType = 'image/jpeg';
       let extension = 'jpg';
+      let docFileName = '';
 
       if (ctx.message.photo && ctx.message.photo.length > 0) {
         const largestPhoto = ctx.message.photo[ctx.message.photo.length - 1];
         fileId = largestPhoto.file_id;
       } else if (ctx.message.document) {
         fileId = ctx.message.document.file_id;
+        docFileName = ctx.message.document.file_name ?? '';
         mimeType = ctx.message.document.mime_type ?? 'application/pdf';
-        extension = mimeType.includes('pdf')
-          ? 'pdf'
-          : mimeType.includes('png')
-            ? 'png'
-            : 'jpg';
       } else {
         return;
       }
@@ -604,20 +681,72 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
       }
       const buffer = Buffer.from(await response.arrayBuffer());
 
-      // Extract value via pdf-parse (if PDF) or Gemini Vision (if Image)
-      const extracted = mimeType.includes('pdf')
-        ? await parsePdfReceipt(buffer)
-        : await parseImageReceiptWithGemini(buffer, mimeType);
+      const isPdf =
+        mimeType.toLowerCase().includes('pdf') ||
+        docFileName.toLowerCase().endsWith('.pdf') ||
+        buffer.subarray(0, 5).toString('ascii') === '%PDF-';
 
-      // Query all open bill_cycles in current and previous month
+      if (isPdf) {
+        mimeType = 'application/pdf';
+        extension = 'pdf';
+      } else if (
+        mimeType.toLowerCase().includes('png') ||
+        docFileName.toLowerCase().endsWith('.png')
+      ) {
+        extension = 'png';
+      } else {
+        extension = 'jpg';
+      }
+
+      // Extract value, date, beneficiary, and document kind (never crash on OCR/PDF parse failures)
+      let extracted: ExtractedReceiptData = {
+        amountCents: null,
+        paidDate: null,
+        beneficiaryHint: null,
+        documentKind: 'UNKNOWN',
+        rawSummary: '',
+      };
+      try {
+        extracted = isPdf
+          ? await parsePdfReceipt(buffer)
+          : await parseImageReceiptWithGemini(buffer, mimeType);
+      } catch (parseErr) {
+        logger.warn(
+          { err: parseErr instanceof Error ? parseErr.message : String(parseErr) },
+          'Falha não-fatal na extração OCR/PDF; prosseguindo para seleção manual'
+        );
+      }
+
+      // Query all open bill_cycles (current, previous, and extracted month if distinct) + active providers
       const [currentMonth, prevMonth] = getCurrentAndPreviousReferenceMonths();
-      const { data: rawCycles } = await deps.supabase
-        .from('bill_cycles')
-        .select('*, bill_providers(name, category)')
-        .in('reference_month', [currentMonth, prevMonth])
-        .in('status', ['PDF_CAPTURED', 'MANUAL_REQUIRED', 'PENDING']);
+      const extractedMonth =
+        extracted.paidDate && /^\d{4}-\d{2}/.test(extracted.paidDate)
+          ? extracted.paidDate.slice(0, 7)
+          : null;
+      const targetMonths = Array.from(
+        new Set([currentMonth, prevMonth, ...(extractedMonth ? [extractedMonth] : [])])
+      );
 
-      const candidates: OpenCycleCandidate[] = (rawCycles ?? []).map((row) => {
+      const [cyclesRes, activeProvidersRes] = await Promise.all([
+        deps.supabase
+          .from('bill_cycles')
+          .select('*, bill_providers(name, category)')
+          .in('reference_month', targetMonths)
+          .in('status', [
+            'PDF_CAPTURED',
+            'MANUAL_REQUIRED',
+            'PENDING',
+            'NOT_FOUND_YET',
+            'WAITING_CAPTCHA',
+          ]),
+        deps.supabase
+          .from('bill_providers')
+          .select('id, name, category')
+          .eq('is_active', true)
+          .order('name'),
+      ]);
+
+      const candidates: OpenCycleCandidate[] = (cyclesRes.data ?? []).map((row) => {
         const prov = (
           row as unknown as {
             bill_providers?: { name: string; category: BillCategory };
@@ -636,8 +765,11 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
         pdfCapturedCycles
       );
 
-      // Case A: Exact unique match (±R$ 0,05) -> auto-archive and reconcile
-      if (evaluation.kind === 'EXACT_UNIQUE_MATCH') {
+      // Case A: Exact unique match (±R$ 0,05) for a receipt -> auto-archive and reconcile
+      if (
+        extracted.documentKind !== 'FATURA' &&
+        evaluation.kind === 'EXACT_UNIQUE_MATCH'
+      ) {
         const matched = evaluation.matchedCycle;
         const uploaded = await deps.driveService.uploadDocument({
           referenceMonth: matched.reference_month,
@@ -661,63 +793,88 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
           })
           .eq('id', matched.id);
 
-        await ctx.reply(
+        await replySafeMarkdown(
+          ctx,
           [
             `✅ *Comprovante Conciliado Automaticamente!*`,
-            `• *Conta:* ${matched.provider_name} (${matched.reference_month})`,
+            `• *Conta:* ${escapeTelegramMarkdown(matched.provider_name)} (${matched.reference_month})`,
             `• *Valor Extraído:* ${formatCentsToBrl(extracted.amountCents)}`,
-            `• *Arquivo no Drive:* [${uploaded.fileName}](${uploaded.webViewLink})`,
-          ].join('\n'),
-          { parse_mode: 'Markdown' }
+            `• *Arquivo no Drive:* [${escapeTelegramMarkdown(uploaded.fileName)}](${uploaded.webViewLink})`,
+          ].join('\n')
         );
         return;
       }
 
-      // Case B: Ambiguous, divergent value, or manual invoice reminder awaiting selection
-      if (candidates.length === 0) {
-        await ctx.reply(
-          `⚠️ Valor extraído: *${formatCentsToBrl(extracted.amountCents)}*, mas não há nenhuma conta em aberto nos meses ${currentMonth} ou ${prevMonth}.`,
-          { parse_mode: 'Markdown' }
+      // Case B: Ambiguous, divergent value, boleto/fatura, or provider without an open cycle yet
+      const hintText =
+        [extracted.beneficiaryHint, extracted.rawSummary].filter(Boolean).join(' ') ||
+        null;
+      const options = buildAttachmentReconciliationOptions({
+        openCycles: candidates,
+        activeProviders: activeProvidersRes.data ?? [],
+        extractedAmountCents: extracted.amountCents,
+        extractedMonth,
+        fallbackMonth: extractedMonth ?? currentMonth,
+        hintText,
+        maxOptions: 8,
+      });
+
+      if (options.length === 0) {
+        await replySafeMarkdown(
+          ctx,
+          `⚠️ Valor extraído: *${formatCentsToBrl(extracted.amountCents)}*, mas não há nenhuma conta ativa cadastrada para conciliar.`
         );
         return;
       }
 
-      const cacheId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const activeKind: 'FATURA' | 'COMPROVANTE' =
+        extracted.documentKind === 'COMPROVANTE'
+          ? 'COMPROVANTE'
+          : extracted.documentKind === 'FATURA'
+            ? 'FATURA'
+            : options[0].status === 'PDF_CAPTURED'
+              ? 'COMPROVANTE'
+              : 'FATURA';
+
+      const cacheId = Math.random().toString(36).slice(2, 10).padEnd(8, '0');
       pendingAttachmentsCache.set(cacheId, {
         buffer,
         mimeType,
         extension,
         extractedAmountCents: extracted.amountCents,
+        extractedDate: extracted.paidDate,
+        beneficiaryHint: extracted.beneficiaryHint,
+        activeKind,
+        options,
         createdAt: Date.now(),
       });
 
-      const keyboard = new InlineKeyboard();
-      for (const candidate of candidates.slice(0, 8)) {
-        const isManualInvoicePending =
-          candidate.status === 'MANUAL_REQUIRED' || candidate.status === 'PENDING';
-        const actionPrefix = isManualInvoicePending ? 'fatura' : 'comprovante';
-        const actionLabel = isManualInvoicePending ? '📄 Salvar Fatura' : '🧾 Conciliar Pago';
+      const keyboard = buildReconciliationKeyboard(cacheId, options, activeKind);
+      const kindLabel =
+        activeKind === 'COMPROVANTE'
+          ? '🧾 Comprovante de Pagamento'
+          : '📄 Boleto / Fatura';
 
-        keyboard
-          .text(
-            `${actionLabel}: ${candidate.provider_name} (${candidate.reference_month} - ${formatCentsToBrl(candidate.amount_cents)})`,
-            `reconcile:${actionPrefix}:${cacheId}:${candidate.id}`
-          )
-          .row();
+      const messageLines = [
+        `🔎 *Confirmação de Conciliação Necessária*`,
+        `• *Tipo Detectado:* ${kindLabel}`,
+        `• *Valor Identificado:* ${formatCentsToBrl(extracted.amountCents)}`,
+      ];
+      if (extracted.beneficiaryHint) {
+        messageLines.push(
+          `• *Beneficiário/Recebedor:* ${escapeTelegramMarkdown(extracted.beneficiaryHint)}`
+        );
       }
-      keyboard.text('❌ Cancelar', `reconcile:cancel:${cacheId}:none`);
+      if (extracted.paidDate) {
+        messageLines.push(
+          `• *Data:* ${extracted.paidDate.split('-').reverse().join('/')}`
+        );
+      }
+      messageLines.push(`Selecione abaixo a qual conta este documento pertence:`);
 
-      await ctx.reply(
-        [
-          `🔎 *Confirmação de Conciliação Necessária*`,
-          `• *Valor Identificado:* ${formatCentsToBrl(extracted.amountCents)}`,
-          `Selecione abaixo a qual conta este documento pertence:`,
-        ].join('\n'),
-        {
-          parse_mode: 'Markdown',
-          reply_markup: keyboard,
-        }
-      );
+      await replySafeMarkdown(ctx, messageLines.join('\n'), {
+        reply_markup: keyboard,
+      });
     } catch (err) {
       logger.error({ err }, 'Erro ao processar arquivo recebido no Telegram');
       await ctx.reply('❌ Ocorreu um erro ao processar seu arquivo. Tente novamente.');
@@ -729,94 +886,168 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
   // --------------------------------------------------------------------------
   bot.on('callback_query:data', async (ctx) => {
     const data = ctx.callbackQuery.data;
-    if (!data.startsWith('reconcile:')) return;
+    if (!data.startsWith('rc:')) return;
 
-    const [, mode, cacheId, cycleId] = data.split(':');
-    if (mode === 'cancel') {
-      pendingAttachmentsCache.delete(cacheId);
-      await ctx.editMessageText('🚫 Operação de conciliação cancelada.');
-      await ctx.answerCallbackQuery();
-      return;
-    }
-
-    const attachment = pendingAttachmentsCache.get(cacheId);
-    if (!attachment) {
-      await ctx.answerCallbackQuery({
-        text: 'Este anexo expirou. Por favor, reenvie o arquivo.',
-        show_alert: true,
-      });
-      return;
-    }
-
-    const { data: cycleRow } = await deps.supabase
-      .from('bill_cycles')
-      .select('*, bill_providers(name, category)')
-      .eq('id', cycleId)
-      .maybeSingle();
-
-    if (!cycleRow) {
-      await ctx.answerCallbackQuery({
-        text: 'Ciclo de fatura não encontrado.',
-        show_alert: true,
-      });
-      return;
-    }
-
-    const prov = (
-      cycleRow as unknown as {
-        bill_providers?: { name: string; category: BillCategory };
+    try {
+      const [, cacheId, action] = data.split(':');
+      if (action === 'x') {
+        pendingAttachmentsCache.delete(cacheId);
+        await ctx.editMessageText('🚫 Operação de conciliação cancelada.');
+        await ctx.answerCallbackQuery();
+        return;
       }
-    ).bill_providers;
-    const providerName = prov?.name ?? 'Provedor';
-    const providerCategory = prov?.category ?? 'OUTROS';
 
-    const docKind = mode === 'fatura' ? 'FATURA' : 'COMPROVANTE';
-    const uploaded = await deps.driveService.uploadDocument({
-      referenceMonth: cycleRow.reference_month,
-      category: providerCategory,
-      providerName,
-      kind: docKind,
-      extension: attachment.extension,
-      mimeType: attachment.mimeType,
-      buffer: attachment.buffer,
-      cycleId: cycleRow.id,
-      providerId: cycleRow.provider_id,
-    });
+      const attachment = pendingAttachmentsCache.get(cacheId);
+      if (!attachment) {
+        await ctx.answerCallbackQuery({
+          text: 'Este anexo expirou. Por favor, reenvie o arquivo.',
+          show_alert: true,
+        });
+        return;
+      }
 
-    if (docKind === 'FATURA') {
-      await deps.supabase
-        .from('bill_cycles')
-        .update({
-          status: 'PDF_CAPTURED',
-          amount_cents: attachment.extractedAmountCents ?? cycleRow.amount_cents,
-          invoice_drive_file_id: uploaded.fileId,
-          invoice_drive_url: uploaded.webViewLink,
+      if (action === 't') {
+        attachment.activeKind =
+          attachment.activeKind === 'FATURA' ? 'COMPROVANTE' : 'FATURA';
+        await ctx.editMessageReplyMarkup({
+          reply_markup: buildReconciliationKeyboard(
+            cacheId,
+            attachment.options,
+            attachment.activeKind
+          ),
+        });
+        await ctx.answerCallbackQuery({
+          text: `Modo alterado para: ${attachment.activeKind === 'FATURA' ? 'Salvar Fatura' : 'Conciliar Pagamento'}`,
+        });
+        return;
+      }
+
+      const optionIndex = Number.parseInt(action ?? '', 10);
+      const option = Number.isInteger(optionIndex)
+        ? attachment.options[optionIndex]
+        : undefined;
+
+      if (!option) {
+        await ctx.answerCallbackQuery({
+          text: 'Opção inválida. Reenvie o arquivo se necessário.',
+          show_alert: true,
+        });
+        return;
+      }
+
+      let cycleRow: {
+        id: string;
+        provider_id: string;
+        reference_month: string;
+        amount_cents: number | null;
+        due_date: string | null;
+      } | null = null;
+
+      if (option.cycleId) {
+        const { data: found } = await deps.supabase
+          .from('bill_cycles')
+          .select('id, provider_id, reference_month, amount_cents, due_date')
+          .eq('id', option.cycleId)
+          .maybeSingle();
+        cycleRow = found;
+      } else {
+        const { data: existing } = await deps.supabase
+          .from('bill_cycles')
+          .select('id, provider_id, reference_month, amount_cents, due_date')
+          .eq('provider_id', option.providerId)
+          .eq('reference_month', option.referenceMonth)
+          .maybeSingle();
+
+        if (existing) {
+          cycleRow = existing;
+        } else {
+          const { data: created, error: upsertError } = await deps.supabase
+            .from('bill_cycles')
+            .upsert(
+              {
+                provider_id: option.providerId,
+                reference_month: option.referenceMonth,
+                status: 'PENDING',
+                amount_cents: attachment.extractedAmountCents,
+                due_date: attachment.extractedDate,
+              },
+              { onConflict: 'provider_id,reference_month' }
+            )
+            .select('id, provider_id, reference_month, amount_cents, due_date')
+            .single();
+
+          if (upsertError) {
+            throw new Error(`Falha ao criar ciclo da conta: ${upsertError.message}`);
+          }
+          cycleRow = created;
+        }
+      }
+
+      if (!cycleRow) {
+        await ctx.answerCallbackQuery({
+          text: 'Ciclo de fatura não encontrado.',
+          show_alert: true,
+        });
+        return;
+      }
+
+      const docKind = attachment.activeKind;
+      const uploaded = await deps.driveService.uploadDocument({
+        referenceMonth: cycleRow.reference_month,
+        category: option.providerCategory,
+        providerName: option.providerName,
+        kind: docKind,
+        extension: attachment.extension,
+        mimeType: attachment.mimeType,
+        buffer: attachment.buffer,
+        cycleId: cycleRow.id,
+        providerId: cycleRow.provider_id,
+      });
+
+      if (docKind === 'FATURA') {
+        await deps.supabase
+          .from('bill_cycles')
+          .update({
+            status: 'PDF_CAPTURED',
+            amount_cents: attachment.extractedAmountCents ?? cycleRow.amount_cents,
+            due_date: cycleRow.due_date ?? attachment.extractedDate,
+            invoice_drive_file_id: uploaded.fileId,
+            invoice_drive_url: uploaded.webViewLink,
+          })
+          .eq('id', cycleRow.id);
+      } else {
+        await deps.supabase
+          .from('bill_cycles')
+          .update({
+            status: 'PAID_RECONCILED',
+            amount_cents: cycleRow.amount_cents ?? attachment.extractedAmountCents,
+            receipt_drive_file_id: uploaded.fileId,
+            receipt_drive_url: uploaded.webViewLink,
+            paid_at: new Date().toISOString(),
+          })
+          .eq('id', cycleRow.id);
+      }
+
+      pendingAttachmentsCache.delete(cacheId);
+      await ctx.answerCallbackQuery({ text: 'Documento arquivado com sucesso!' });
+      await editMessageSafeMarkdown(
+        ctx,
+        [
+          `✅ *${docKind === 'FATURA' ? 'Fatura Arquivada' : 'Comprovante Conciliado'} com Sucesso!*`,
+          `• *Conta:* ${escapeTelegramMarkdown(option.providerName)} (${cycleRow.reference_month})`,
+          `• *Valor:* ${formatCentsToBrl(attachment.extractedAmountCents ?? cycleRow.amount_cents)}`,
+          `• *Google Drive:* [${escapeTelegramMarkdown(uploaded.fileName)}](${uploaded.webViewLink})`,
+        ].join('\n')
+      );
+    } catch (err) {
+      logger.error({ err }, 'Erro ao processar callback de conciliação no Telegram');
+      await ctx
+        .answerCallbackQuery({
+          text: '❌ Erro ao arquivar documento. Tente novamente.',
+          show_alert: true,
         })
-        .eq('id', cycleRow.id);
-    } else {
-      await deps.supabase
-        .from('bill_cycles')
-        .update({
-          status: 'PAID_RECONCILED',
-          amount_cents: cycleRow.amount_cents ?? attachment.extractedAmountCents,
-          receipt_drive_file_id: uploaded.fileId,
-          receipt_drive_url: uploaded.webViewLink,
-          paid_at: new Date().toISOString(),
-        })
-        .eq('id', cycleRow.id);
+        .catch(() => {});
     }
-
-    pendingAttachmentsCache.delete(cacheId);
-    await ctx.answerCallbackQuery({ text: 'Documento arquivado com sucesso!' });
-    await ctx.editMessageText(
-      [
-        `✅ *${docKind === 'FATURA' ? 'Fatura Arquivada' : 'Comprovante Conciliado'} com Sucesso!*`,
-        `• *Conta:* ${providerName} (${cycleRow.reference_month})`,
-        `• *Valor:* ${formatCentsToBrl(attachment.extractedAmountCents ?? cycleRow.amount_cents)}`,
-        `• *Google Drive:* [${uploaded.fileName}](${uploaded.webViewLink})`,
-      ].join('\n'),
-      { parse_mode: 'Markdown' }
-    );
   });
 
   return bot;
@@ -839,7 +1070,7 @@ export async function sendCapturedInvoiceNotification(params: {
   const targetChats = getSendableTelegramChatIds();
   const caption = [
     `📄 *Nova Fatura Capturada!*`,
-    `• *Conta:* ${params.providerName} (${params.referenceMonth})`,
+    `• *Conta:* ${escapeTelegramMarkdown(params.providerName)} (${params.referenceMonth})`,
     `• *Valor:* ${formatCentsToBrl(params.amountCents)}`,
     `• *Vencimento:* ${params.dueDate ?? 'Não identificado'}`,
     `• *Google Drive:* [Abrir no Drive](${params.driveUrl})`,

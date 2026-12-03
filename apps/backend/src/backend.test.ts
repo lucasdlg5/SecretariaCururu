@@ -5,16 +5,22 @@ import {
   GoogleDriveService,
 } from './services/drive.js';
 import {
+  detectDocumentKindFromText,
   extractAmountCentsFromText,
+  extractBeneficiaryFromText,
   extractDateFromText,
+  parsePdfReceipt,
 } from './services/receipt-parser.js';
 import {
   type OpenCycleCandidate,
+  buildAttachmentReconciliationOptions,
   evaluateReceiptReconciliation,
 } from './services/reconciliation.js';
 import { buildFastifyServer } from './server.js';
 import {
+  buildReconciliationKeyboard,
   checkAndRecordBotInteraction,
+  escapeTelegramMarkdown,
   INACTIVITY_THRESHOLD_MS,
   setLastBotInteractionAt,
 } from './bot/telegram.js';
@@ -543,5 +549,228 @@ describe('Fastify Webhook Security (X-Telegram-Bot-Api-Secret-Token)', () => {
     expect(msg2).toContain('248,90');
     expect(msg2).toContain('Gás - Comgás');
     expect(msg2).toContain('87,40');
+  });
+});
+
+describe('Santander PDFs, Resilient Parsing, Telegram Callback Bounds & Candidate Ranking', () => {
+  it('parses all 4 Santander PDF OCR texts (Pix, payment receipts, and boleto with/without Valor Cobrado)', () => {
+    const saaePix = [
+      'Comprovante do Pix',
+      '21/11/2026 - 13:50:53',
+      'Valor pago',
+      'R$ 96,74',
+      'Dados do recebedor',
+      'Para',
+      'Saae Servico Autonomo de Agua e Esgoto de Jacarei',
+      'CNPJ',
+      '48.***.***/0001-6*',
+      'Código de autenticação',
+      '89BE486AF8FC3CF89814848',
+    ].join('\n');
+
+    expect(extractAmountCentsFromText(saaePix)).toBe(9674);
+    expect(extractDateFromText(saaePix)).toBe('2026-11-21');
+    expect(extractBeneficiaryFromText(saaePix)).toBe(
+      'Saae Servico Autonomo de Agua e Esgoto de Jacarei'
+    );
+    expect(detectDocumentKindFromText(saaePix)).toBe('COMPROVANTE');
+
+    const netJacareiReceipt = [
+      'Comprovante de Pagamento',
+      '21/11/2026 13:53:03',
+      'Valor Pago',
+      'R$ 129,90',
+      'Data de Vencimento',
+      '20/11/2026',
+      'Nome do Beneficiário',
+      'Net Jacarei Telecon Ltda Epp',
+      'Nome do Beneficiário Final',
+      'Net Jacarei Telecom Ltda',
+      'Valor nominal',
+      'R$ 134,90',
+      'Autenticação bancária',
+      'MBBMXsl19RtnvPY4mjbrPRV',
+    ].join('\n');
+
+    expect(extractAmountCentsFromText(netJacareiReceipt)).toBe(12990);
+    expect(extractDateFromText(netJacareiReceipt)).toBe('2026-11-21');
+    expect(extractBeneficiaryFromText(netJacareiReceipt)).toBe(
+      'Net Jacarei Telecom Ltda'
+    );
+    expect(detectDocumentKindFromText(netJacareiReceipt)).toBe('COMPROVANTE');
+
+    const aluguelReceipt = [
+      'Comprovante de Pagamento',
+      '30/11/2026 23:27:11',
+      'Valor pago',
+      'R$ 1.439,29',
+      'Nome do beneficiário',
+      'Cristina Sarturi Rosendo Corret',
+      'Autenticação bancária',
+      'MBB49cPTMwbu8liovKRpWyP',
+    ].join('\n');
+
+    expect(extractAmountCentsFromText(aluguelReceipt)).toBe(143929);
+    expect(extractDateFromText(aluguelReceipt)).toBe('2026-11-30');
+    expect(extractBeneficiaryFromText(aluguelReceipt)).toBe(
+      'Cristina Sarturi Rosendo Corret'
+    );
+    expect(detectDocumentKindFromText(aluguelReceipt)).toBe('COMPROVANTE');
+
+    const aluguelBoletoWithCobrado = [
+      '033-7 RECIBO DO PAGADOR',
+      'PAGÁVEL PREFERENCIALMENTE NO SANTANDER',
+      'Vencimento',
+      '30/11/2026',
+      'Beneficiário',
+      'CRISTINA SARTURI ROSENDO CORRETAGEM DE IMOVEIS E G - 64.230.660/0001-41',
+      'Nosso Número',
+      '287',
+      '(=) Valor do Documento',
+      '1.439,29',
+      '(=) Valor Cobrado',
+      '1.439,29',
+      'Autenticação Mecânica',
+    ].join('\n');
+
+    expect(extractAmountCentsFromText(aluguelBoletoWithCobrado)).toBe(143929);
+    expect(extractDateFromText(aluguelBoletoWithCobrado)).toBe('2026-11-30');
+    expect(extractBeneficiaryFromText(aluguelBoletoWithCobrado)).toBe(
+      'CRISTINA SARTURI ROSENDO CORRETAGEM DE IMOVEIS E G'
+    );
+    expect(detectDocumentKindFromText(aluguelBoletoWithCobrado)).toBe('FATURA');
+
+    const aluguelBoletoOnlyValorDocumento = [
+      '033-7 RECIBO DO PAGADOR',
+      'Vencimento',
+      '30/11/2026',
+      'Beneficiário',
+      'CRISTINA SARTURI ROSENDO CORRETAGEM DE IMOVEIS E G - 64.230.660/0001-41',
+      '(=) Valor do Documento',
+      '1.439,29',
+    ].join('\n');
+
+    expect(extractAmountCentsFromText(aluguelBoletoOnlyValorDocumento)).toBe(143929);
+    expect(detectDocumentKindFromText(aluguelBoletoOnlyValorDocumento)).toBe('FATURA');
+  });
+
+  it('does not throw when parsePdfReceipt receives malformed PDF bytes', async () => {
+    const res = await parsePdfReceipt(Buffer.from('not-a-valid-pdf'), {
+      geminiApiKey: '',
+    });
+    expect(res.amountCents).toBeNull();
+    expect(res.documentKind).toBe('UNKNOWN');
+  });
+
+  it('keeps all InlineKeyboard callback_data payloads <= 64 bytes and includes toggle + cancel', () => {
+    const keyboard = buildReconciliationKeyboard(
+      'a1b2c3d4',
+      [
+        {
+          cycleId: '123e4567-e89b-12d3-a456-426614174000',
+          providerId: '223e4567-e89b-12d3-a456-426614174000',
+          providerName: 'Água - SAAE Jacareí',
+          providerCategory: 'AGUA',
+          referenceMonth: '2026-11',
+          status: 'PDF_CAPTURED',
+          amountCents: 9674,
+          matchScore: 18,
+        },
+        {
+          cycleId: null,
+          providerId: '323e4567-e89b-12d3-a456-426614174000',
+          providerName: 'Aluguel Mensal',
+          providerCategory: 'ALUGUEL',
+          referenceMonth: '2026-11',
+          status: 'NEW_CYCLE',
+          amountCents: null,
+          matchScore: 10,
+        },
+      ],
+      'COMPROVANTE'
+    );
+
+    const callbackDataList = keyboard.inline_keyboard
+      .flat()
+      .map((btn) => ('callback_data' in btn ? btn.callback_data : undefined))
+      .filter((d): d is string => Boolean(d));
+
+    expect(callbackDataList).toContain('rc:a1b2c3d4:0');
+    expect(callbackDataList).toContain('rc:a1b2c3d4:1');
+    expect(callbackDataList).toContain('rc:a1b2c3d4:t');
+    expect(callbackDataList).toContain('rc:a1b2c3d4:x');
+    for (const cb of callbackDataList) {
+      expect(Buffer.byteLength(cb, 'utf8')).toBeLessThanOrEqual(64);
+    }
+  });
+
+  it('includes active providers without existing bill_cycles rows and ranks by beneficiary hint', () => {
+    const activeProviders = [
+      { id: 'prov-luz', name: 'Luz - EDP', category: 'LUZ' as const },
+      { id: 'prov-agua', name: 'Água - SAAE Jacareí', category: 'AGUA' as const },
+      { id: 'prov-net', name: 'Internet - NJCI', category: 'INTERNET' as const },
+      { id: 'prov-aluguel', name: 'Aluguel Mensal', category: 'ALUGUEL' as const },
+    ];
+
+    const openCycles: OpenCycleCandidate[] = [
+      {
+        id: 'cycle-luz',
+        provider_id: 'prov-luz',
+        provider_name: 'Luz - EDP',
+        provider_category: 'LUZ',
+        reference_month: '2026-11',
+        status: 'PDF_CAPTURED',
+        amount_cents: 40045,
+        due_date: '2026-11-15',
+        barcode_hash: null,
+        invoice_drive_file_id: null,
+        invoice_drive_url: null,
+        receipt_drive_file_id: null,
+        receipt_drive_url: null,
+        attempt_count: 1,
+        last_attempt_at: null,
+        paid_at: null,
+        created_at: '',
+        updated_at: '',
+      },
+    ];
+
+    const saaeRanked = buildAttachmentReconciliationOptions({
+      openCycles,
+      activeProviders,
+      extractedAmountCents: 9674,
+      extractedMonth: '2026-11',
+      fallbackMonth: '2026-11',
+      hintText: 'Saae Servico Autonomo de Agua e Esgoto de Jacarei',
+    });
+    expect(saaeRanked[0].providerName).toBe('Água - SAAE Jacareí');
+    expect(saaeRanked[0].cycleId).toBeNull();
+    expect(saaeRanked[0].status).toBe('NEW_CYCLE');
+
+    const netRanked = buildAttachmentReconciliationOptions({
+      openCycles,
+      activeProviders,
+      extractedAmountCents: 12990,
+      extractedMonth: '2026-11',
+      fallbackMonth: '2026-11',
+      hintText: 'Net Jacarei Telecom Ltda',
+    });
+    expect(netRanked[0].providerName).toBe('Internet - NJCI');
+
+    const aluguelRanked = buildAttachmentReconciliationOptions({
+      openCycles,
+      activeProviders,
+      extractedAmountCents: 143929,
+      extractedMonth: '2026-11',
+      fallbackMonth: '2026-11',
+      hintText: 'CRISTINA SARTURI ROSENDO CORRETAGEM DE IMOVEIS',
+    });
+    expect(aluguelRanked[0].providerName).toBe('Aluguel Mensal');
+  });
+
+  it('escapes underscores and Markdown tokens in filenames for Telegram messages', () => {
+    expect(
+      escapeTelegramMarkdown('2026-11_AGUA_AGUA_SAAE_JACAREI_COMPROVANTE.pdf')
+    ).toBe('2026-11\\_AGUA\\_AGUA\\_SAAE\\_JACAREI\\_COMPROVANTE.pdf');
   });
 });
