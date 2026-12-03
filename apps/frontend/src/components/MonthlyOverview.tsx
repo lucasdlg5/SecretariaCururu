@@ -478,15 +478,17 @@ export const MonthlyOverview: React.FC<MonthlyOverviewProps> = ({
                           </button>
                         )}
 
-                        <button
-                          type="button"
-                          onClick={() => onTriggerProvider(provider)}
-                          disabled={triggeringId === provider.id}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
-                        >
-                          <Play className="w-3.5 h-3.5" />
-                          {triggeringId === provider.id ? 'Buscando...' : 'Capturar'}
-                        </button>
+                        {provider.mode !== 'MANUAL_REMINDER' && (
+                          <button
+                            type="button"
+                            onClick={() => onTriggerProvider(provider)}
+                            disabled={triggeringId === provider.id}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            <Play className="w-3.5 h-3.5" />
+                            {triggeringId === provider.id ? 'Buscando...' : 'Capturar'}
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>

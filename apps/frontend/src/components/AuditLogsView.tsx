@@ -174,7 +174,7 @@ export const AuditLogsView: React.FC<AuditLogsViewProps> = ({
                     </button>
                   )}
 
-                  {provider && (
+                  {provider && provider.mode !== 'MANUAL_REMINDER' && (
                     <button
                       type="button"
                       onClick={() => onTriggerProvider(provider)}

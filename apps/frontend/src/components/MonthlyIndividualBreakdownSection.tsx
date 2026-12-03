@@ -982,7 +982,7 @@ export const MonthlyIndividualBreakdownSection: React.FC<
                     </button>
                   )}
 
-                  {onTriggerProvider && (
+                  {onTriggerProvider && provider.mode !== 'MANUAL_REMINDER' && (
                     <button
                       type="button"
                       onClick={() => onTriggerProvider(provider)}
