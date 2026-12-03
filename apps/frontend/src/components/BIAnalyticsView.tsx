@@ -40,6 +40,12 @@ interface BIAnalyticsViewProps {
   selectedMonth?: string;
   onSelectMonth?: (month: string) => void;
   onTriggerProvider?: (provider: BillProviderRow) => void;
+  onEditCycle?: (
+    provider: BillProviderRow,
+    cycle: BillCycleRow | null,
+    month: string
+  ) => void;
+  onDeleteCycle?: (provider: BillProviderRow, cycle: BillCycleRow) => void;
   triggeringId?: string | null;
 }
 
@@ -183,6 +189,8 @@ export const BIAnalyticsView: React.FC<BIAnalyticsViewProps> = ({
   selectedMonth,
   onSelectMonth,
   onTriggerProvider,
+  onEditCycle,
+  onDeleteCycle,
   triggeringId,
 }) => {
   // Compute historical due date predictions for all active providers for the next cycle (2026-09 / 2026-10)
@@ -733,6 +741,8 @@ export const BIAnalyticsView: React.FC<BIAnalyticsViewProps> = ({
         selectedMonth={selectedMonth}
         onSelectMonth={onSelectMonth}
         onTriggerProvider={onTriggerProvider}
+        onEditCycle={onEditCycle}
+        onDeleteCycle={onDeleteCycle}
         triggeringId={triggeringId}
       />
     </div>

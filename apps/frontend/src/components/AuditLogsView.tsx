@@ -7,6 +7,8 @@ import {
   Clock,
   RefreshCw,
   HardDriveUpload,
+  Pencil,
+  Trash2,
 } from 'lucide-react';
 import type { BillProviderRow, ExecutionLogRow } from '@secretaria/shared';
 
@@ -16,6 +18,8 @@ interface AuditLogsViewProps {
   onTriggerAll: () => void;
   onTriggerProvider: (provider: BillProviderRow) => void;
   onReconcileStorage?: () => void;
+  onEditLog?: (log: ExecutionLogRow) => void;
+  onDeleteLog?: (log: ExecutionLogRow) => void;
   isTriggering: boolean;
 }
 
@@ -25,6 +29,8 @@ export const AuditLogsView: React.FC<AuditLogsViewProps> = ({
   onTriggerAll,
   onTriggerProvider,
   onReconcileStorage,
+  onEditLog,
+  onDeleteLog,
   isTriggering,
 }) => {
   const providerById = new Map(providers.map((p) => [p.id, p]));
@@ -141,8 +147,34 @@ export const AuditLogsView: React.FC<AuditLogsViewProps> = ({
                   </p>
                 </div>
 
-                {provider && (
-                  <div className="shrink-0">
+                <div className="shrink-0 flex flex-wrap items-center gap-1.5">
+                  {onEditLog && (
+                    <button
+                      type="button"
+                      onClick={() => onEditLog(log)}
+                      title="Editar registro de log"
+                      aria-label={`Editar log ${log.id}`}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 transition-colors cursor-pointer"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                      Editar
+                    </button>
+                  )}
+
+                  {onDeleteLog && (
+                    <button
+                      type="button"
+                      onClick={() => onDeleteLog(log)}
+                      title="Excluir registro de log"
+                      aria-label={`Excluir log ${log.id}`}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-rose-950/70 text-rose-300 border border-slate-700 hover:border-rose-500/40 transition-colors cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Excluir
+                    </button>
+                  )}
+
+                  {provider && (
                     <button
                       type="button"
                       onClick={() => onTriggerProvider(provider)}
@@ -152,8 +184,8 @@ export const AuditLogsView: React.FC<AuditLogsViewProps> = ({
                       <Play className="w-3.5 h-3.5 text-emerald-400" />
                       Reexecutar Conta
                     </button>
-                  </div>
-                )}
+                  )}
+                </div>
               </div>
             );
           })}

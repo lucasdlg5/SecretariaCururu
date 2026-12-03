@@ -774,3 +774,226 @@ describe('Santander PDFs, Resilient Parsing, Telegram Callback Bounds & Candidat
     ).toBe('2026-11\\_AGUA\\_AGUA\\_SAAE\\_JACAREI\\_COMPROVANTE.pdf');
   });
 });
+
+describe('Dashboard CRUD API Routes (Edit & Delete Cycles, Providers, and Logs)', () => {
+  it('supports POST /api/cycles, PUT /api/cycles/:id (clearing file_id when url=null), DELETE /api/cycles/:id, and 404/400 responses', async () => {
+    const cycleUpdates: Array<Record<string, unknown>> = [];
+    const upsertedPayloads: Array<Record<string, unknown>> = [];
+    const deletedIds: string[] = [];
+
+    const supabaseMock = {
+      from: (table: string) => {
+        if (table === 'bill_cycles') {
+          return {
+            upsert: (payload: Record<string, unknown>) => {
+              upsertedPayloads.push(payload);
+              return {
+                select: () => ({
+                  single: async () => ({
+                    data: { id: 'cycle-upserted-1', ...payload },
+                    error: null,
+                  }),
+                }),
+              };
+            },
+            update: (payload: Record<string, unknown>) => {
+              cycleUpdates.push(payload);
+              return {
+                eq: (_col: string, val: string) => ({
+                  select: () => ({
+                    maybeSingle: async () =>
+                      val === 'missing-id'
+                        ? { data: null, error: null }
+                        : { data: { id: val, ...payload }, error: null },
+                  }),
+                }),
+              };
+            },
+            delete: () => ({
+              eq: (_col: string, val: string) => ({
+                select: () => ({
+                  maybeSingle: async () => {
+                    if (val === 'missing-id') return { data: null, error: null };
+                    deletedIds.push(val);
+                    return { data: { id: val }, error: null };
+                  },
+                }),
+              }),
+            }),
+          };
+        }
+        return {};
+      },
+    } as unknown as TypedSupabaseClient;
+
+    const server = await buildFastifyServer({
+      supabase: supabaseMock,
+      githubTrigger: {} as GitHubActionsTriggerService,
+    });
+
+    const upsertRes = await server.inject({
+      method: 'POST',
+      url: '/api/cycles',
+      payload: {
+        provider_id: 'prov-agua',
+        reference_month: '2026-11',
+        status: 'PAID_RECONCILED',
+        amount_cents: 9674,
+        paid_at: '2026-11-21',
+      },
+    });
+    expect(upsertRes.statusCode).toBe(200);
+    expect(upsertedPayloads[0].paid_at).toBe('2026-11-21T12:00:00.000Z');
+
+    const updateRes = await server.inject({
+      method: 'PUT',
+      url: '/api/cycles/cycle-123',
+      payload: {
+        status: 'PDF_CAPTURED',
+        amount_cents: 13490,
+        receipt_drive_url: null,
+      },
+    });
+    expect(updateRes.statusCode).toBe(200);
+    expect(cycleUpdates[0].receipt_drive_url).toBeNull();
+    expect(cycleUpdates[0].receipt_drive_file_id).toBeNull();
+
+    const invalidUpdateRes = await server.inject({
+      method: 'PUT',
+      url: '/api/cycles/cycle-123',
+      payload: { due_date: 'invalid-date' },
+    });
+    expect(invalidUpdateRes.statusCode).toBe(400);
+
+    const notFoundDeleteRes = await server.inject({
+      method: 'DELETE',
+      url: '/api/cycles/missing-id',
+    });
+    expect(notFoundDeleteRes.statusCode).toBe(404);
+
+    const deleteRes = await server.inject({
+      method: 'DELETE',
+      url: '/api/cycles/cycle-123',
+    });
+    expect(deleteRes.statusCode).toBe(200);
+    expect(deletedIds).toEqual(['cycle-123']);
+  });
+
+  it('supports PUT/DELETE /api/providers/:id (stripping encrypted_secrets) and PUT/DELETE /api/logs/:id (sanitizing PII)', async () => {
+    const logUpdates: Array<Record<string, unknown>> = [];
+
+    const supabaseMock = {
+      from: (table: string) => {
+        if (table === 'bill_providers') {
+          return {
+            update: (payload: Record<string, unknown>) => ({
+              eq: (_col: string, val: string) => ({
+                select: () => ({
+                  maybeSingle: async () =>
+                    val === 'missing'
+                      ? { data: null, error: null }
+                      : {
+                          data: {
+                            id: val,
+                            name: 'Luz - EDP',
+                            category: 'LUZ',
+                            mode: 'WEB_AUTOMATION',
+                            is_active: true,
+                            trigger_day: 5,
+                            due_day_default: 15,
+                            portal_url: 'https://www.edponline.com.br/',
+                            max_retry_days: 3,
+                            workflow_steps: [],
+                            fallback_workflow_steps: [],
+                            created_at: '',
+                            updated_at: '',
+                            ...payload,
+                          },
+                          error: null,
+                        },
+                }),
+              }),
+            }),
+            delete: () => ({
+              eq: (_col: string, val: string) => ({
+                select: () => ({
+                  maybeSingle: async () =>
+                    val === 'missing'
+                      ? { data: null, error: null }
+                      : { data: { id: val }, error: null },
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'execution_logs') {
+          return {
+            update: (payload: Record<string, unknown>) => {
+              logUpdates.push(payload);
+              return {
+                eq: (_col: string, val: string) => ({
+                  select: () => ({
+                    maybeSingle: async () => ({
+                      data: { id: val, ...payload },
+                      error: null,
+                    }),
+                  }),
+                }),
+              };
+            },
+            delete: () => ({
+              eq: (_col: string, val: string) => ({
+                select: () => ({
+                  maybeSingle: async () => ({ data: { id: val }, error: null }),
+                }),
+              }),
+            }),
+          };
+        }
+        return {};
+      },
+    } as unknown as TypedSupabaseClient;
+
+    const server = await buildFastifyServer({
+      supabase: supabaseMock,
+      githubTrigger: {} as GitHubActionsTriggerService,
+    });
+
+    const provPut = await server.inject({
+      method: 'PUT',
+      url: '/api/providers/prov-1',
+      payload: { name: 'Luz - EDP SP', due_day_default: 10 },
+    });
+    expect(provPut.statusCode).toBe(200);
+    const provBody = provPut.json() as { provider: Record<string, unknown> };
+    expect(provBody.provider.name).toBe('Luz - EDP SP');
+    expect(provBody.provider.encrypted_secrets).toEqual({});
+
+    const provDel = await server.inject({
+      method: 'DELETE',
+      url: '/api/providers/prov-1',
+    });
+    expect(provDel.statusCode).toBe(200);
+    expect(provDel.json()).toEqual({ deletedId: 'prov-1' });
+
+    const logPut = await server.inject({
+      method: 'PUT',
+      url: '/api/logs/log-1',
+      payload: {
+        status: 'SUCCESS',
+        sanitized_message: 'Ajuste manual para CPF 123.456.789-01 concluído',
+      },
+    });
+    expect(logPut.statusCode).toBe(200);
+    expect(logUpdates[0].sanitized_message).toBe(
+      'Ajuste manual para CPF [REDACTED_CPF] concluído'
+    );
+
+    const logDel = await server.inject({
+      method: 'DELETE',
+      url: '/api/logs/log-1',
+    });
+    expect(logDel.statusCode).toBe(200);
+    expect(logDel.json()).toEqual({ deletedId: 'log-1' });
+  });
+});

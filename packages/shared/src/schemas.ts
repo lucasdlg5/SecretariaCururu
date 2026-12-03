@@ -176,3 +176,56 @@ export const CreateProviderInputSchema = z
   });
 
 export type CreateProviderInput = z.infer<typeof CreateProviderInputSchema>;
+
+// ============================================================================
+// 5. Manual Dashboard Edit / Delete Schemas (Cycles, Providers, Audit Logs)
+// ============================================================================
+export const UpdateBillCycleInputSchema = z.object({
+  status: CycleStatusSchema.optional(),
+  amount_cents: z.number().int().min(0).nullable().optional(),
+  due_date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'Data de vencimento deve estar no formato YYYY-MM-DD')
+    .nullable()
+    .optional(),
+  paid_at: z.string().min(10).nullable().optional(),
+  invoice_drive_url: z.string().url('URL da fatura inválida').nullable().optional(),
+  invoice_drive_file_id: z.string().nullable().optional(),
+  receipt_drive_url: z.string().url('URL do comprovante inválida').nullable().optional(),
+  receipt_drive_file_id: z.string().nullable().optional(),
+  consumption_value: z.number().min(0).nullable().optional(),
+  consumption_unit: z.string().max(24).nullable().optional(),
+  unit_tariff_brl: z.number().min(0).nullable().optional(),
+  tax_amount_cents: z.number().int().min(0).nullable().optional(),
+  tariff_flag: z.string().max(40).nullable().optional(),
+  billing_days: z.number().int().min(0).max(366).nullable().optional(),
+});
+export type UpdateBillCycleInput = z.infer<typeof UpdateBillCycleInputSchema>;
+
+export const UpsertBillCycleInputSchema = UpdateBillCycleInputSchema.extend({
+  provider_id: z.string().min(1, 'provider_id obrigatório'),
+  reference_month: z
+    .string()
+    .regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Mês de referência deve estar no formato YYYY-MM'),
+});
+export type UpsertBillCycleInput = z.infer<typeof UpsertBillCycleInputSchema>;
+
+export const UpdateProviderInputSchema = z.object({
+  name: z.string().min(2, 'Nome deve ter pelo menos 2 caracteres').max(80).optional(),
+  category: BillCategorySchema.optional(),
+  mode: ProviderModeSchema.optional(),
+  is_active: z.boolean().optional(),
+  trigger_day: z.number().int().min(1).max(31).optional(),
+  due_day_default: z.number().int().min(1).max(31).optional(),
+  portal_url: z.string().url('URL do portal inválida').nullable().optional(),
+  max_retry_days: z.number().int().min(1).max(15).optional(),
+});
+export type UpdateProviderInput = z.infer<typeof UpdateProviderInputSchema>;
+
+export const UpdateExecutionLogInputSchema = z.object({
+  status: z.string().min(1).max(60).optional(),
+  step_reached: z.string().max(120).nullable().optional(),
+  sanitized_message: z.string().min(1).max(2000).optional(),
+  error_code: z.string().max(80).nullable().optional(),
+});
+export type UpdateExecutionLogInput = z.infer<typeof UpdateExecutionLogInputSchema>;

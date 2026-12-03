@@ -12,6 +12,9 @@ import type {
   BillCycleRow,
   BillProviderRow,
   ExecutionLogRow,
+  UpdateBillCycleInput,
+  UpdateExecutionLogInput,
+  UpdateProviderInput,
 } from '@secretaria/shared';
 import {
   BACKEND_API_URL,
@@ -24,8 +27,38 @@ import { BIAnalyticsView } from './components/BIAnalyticsView.js';
 import { MonthlyIndividualBreakdownSection } from './components/MonthlyIndividualBreakdownSection.js';
 import { AuditLogsView } from './components/AuditLogsView.js';
 import { ProviderWizard } from './components/ProviderWizard.js';
+import {
+  BillCycleEditModal,
+  DeleteConfirmModal,
+  ExecutionLogEditModal,
+  ProviderEditModal,
+} from './components/RecordEditModals.js';
 
 type ActiveTab = 'overview' | 'bi' | 'monthly_breakdown' | 'audit' | 'wizard';
+
+type DeleteTarget =
+  | { kind: 'cycle'; provider: BillProviderRow; cycle: BillCycleRow }
+  | { kind: 'provider'; provider: BillProviderRow }
+  | { kind: 'log'; log: ExecutionLogRow };
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+async function extractApiError(res: Response, fallback: string): Promise<string> {
+  try {
+    const body = (await res.json()) as {
+      error?: string;
+      issues?: Array<{ message?: string }>;
+    };
+    if (Array.isArray(body.issues) && body.issues.length > 0 && body.issues[0]?.message) {
+      return body.issues[0].message;
+    }
+    if (body.error) return body.error;
+  } catch {
+    // ignore JSON parse failure
+  }
+  return `${fallback} (HTTP ${res.status})`;
+}
 
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
@@ -37,6 +70,17 @@ export const App: React.FC = () => {
   const [logs, setLogs] = useState<ExecutionLogRow[]>([]);
   const [triggeringId, setTriggeringId] = useState<string | null>(null);
   const [bannerMessage, setBannerMessage] = useState<string | null>(null);
+
+  const [editingCycleTarget, setEditingCycleTarget] = useState<{
+    provider: BillProviderRow;
+    cycle: BillCycleRow | null;
+    month: string;
+  } | null>(null);
+  const [editingProvider, setEditingProvider] = useState<BillProviderRow | null>(null);
+  const [editingLog, setEditingLog] = useState<ExecutionLogRow | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
+  const [isMutating, setIsMutating] = useState<boolean>(false);
+  const [modalError, setModalError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -189,6 +233,246 @@ export const App: React.FC = () => {
     setBannerMessage(`✅ Novo processo "${newProvider.name}" adicionado ao painel!`);
   };
 
+  const openEditCycle = (
+    provider: BillProviderRow,
+    cycle: BillCycleRow | null,
+    month: string
+  ) => {
+    setModalError(null);
+    setEditingCycleTarget({ provider, cycle, month });
+  };
+
+  const openDeleteCycle = (provider: BillProviderRow, cycle: BillCycleRow) => {
+    setModalError(null);
+    setDeleteTarget({ kind: 'cycle', provider, cycle });
+  };
+
+  const openEditProvider = (provider: BillProviderRow) => {
+    setModalError(null);
+    setEditingProvider(provider);
+  };
+
+  const openDeleteProvider = (provider: BillProviderRow) => {
+    setModalError(null);
+    setDeleteTarget({ kind: 'provider', provider });
+  };
+
+  const openEditLog = (log: ExecutionLogRow) => {
+    setModalError(null);
+    setEditingLog(log);
+  };
+
+  const openDeleteLog = (log: ExecutionLogRow) => {
+    setModalError(null);
+    setDeleteTarget({ kind: 'log', log });
+  };
+
+  const handleSaveCycle = async (
+    payload: UpdateBillCycleInput,
+    existingCycleId: string | null,
+    providerId: string,
+    targetMonth: string
+  ) => {
+    setIsMutating(true);
+    setModalError(null);
+    try {
+      const hasPersistedUuid = Boolean(
+        existingCycleId && UUID_REGEX.test(existingCycleId)
+      );
+      const url = hasPersistedUuid
+        ? `${BACKEND_API_URL}/api/cycles/${encodeURIComponent(existingCycleId!)}`
+        : `${BACKEND_API_URL}/api/cycles`;
+      const method = hasPersistedUuid ? 'PUT' : 'POST';
+      const body = hasPersistedUuid
+        ? payload
+        : { ...payload, provider_id: providerId, reference_month: targetMonth };
+
+      const res = await fetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+
+      if (!res.ok) {
+        setModalError(
+          await extractApiError(res, 'Não foi possível salvar o registro da conta')
+        );
+        return;
+      }
+
+      const data = (await res.json()) as { cycle: BillCycleRow };
+      const savedCycle = data.cycle;
+
+      setAllCycles((prev) => [
+        savedCycle,
+        ...prev.filter(
+          (c) =>
+            c.id !== savedCycle.id &&
+            !(
+              c.provider_id === savedCycle.provider_id &&
+              c.reference_month === savedCycle.reference_month
+            )
+        ),
+      ]);
+
+      if (savedCycle.reference_month === referenceMonth) {
+        setCycles((prev) => [
+          savedCycle,
+          ...prev.filter(
+            (c) =>
+              c.id !== savedCycle.id &&
+              !(
+                c.provider_id === savedCycle.provider_id &&
+                c.reference_month === savedCycle.reference_month
+              )
+          ),
+        ]);
+      }
+
+      setEditingCycleTarget(null);
+      setBannerMessage(
+        `✅ Registro de conta (${savedCycle.reference_month}) salvo com sucesso no banco de dados!`
+      );
+    } catch (err) {
+      setModalError(
+        err instanceof Error ? err.message : 'Erro de comunicação com o backend.'
+      );
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
+  const handleSaveProvider = async (
+    providerId: string,
+    payload: UpdateProviderInput
+  ) => {
+    setIsMutating(true);
+    setModalError(null);
+    try {
+      const res = await fetch(
+        `${BACKEND_API_URL}/api/providers/${encodeURIComponent(providerId)}`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }
+      );
+
+      if (!res.ok) {
+        setModalError(await extractApiError(res, 'Não foi possível atualizar o provedor'));
+        return;
+      }
+
+      const data = (await res.json()) as { provider: BillProviderRow };
+      const updated = data.provider;
+      setProviders((prev) =>
+        prev.map((p) => (p.id === updated.id ? { ...p, ...updated } : p))
+      );
+      setEditingProvider(null);
+      setBannerMessage(`✅ Provedor "${updated.name}" atualizado com sucesso!`);
+    } catch (err) {
+      setModalError(
+        err instanceof Error ? err.message : 'Erro de comunicação com o backend.'
+      );
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
+  const handleSaveLog = async (logId: string, payload: UpdateExecutionLogInput) => {
+    setIsMutating(true);
+    setModalError(null);
+    try {
+      const res = await fetch(
+        `${BACKEND_API_URL}/api/logs/${encodeURIComponent(logId)}`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }
+      );
+
+      if (!res.ok) {
+        setModalError(await extractApiError(res, 'Não foi possível atualizar o log'));
+        return;
+      }
+
+      const data = (await res.json()) as { log: ExecutionLogRow };
+      const updated = data.log;
+      setLogs((prev) => prev.map((l) => (l.id === updated.id ? updated : l)));
+      setEditingLog(null);
+      setBannerMessage('✅ Registro de auditoria atualizado com sucesso!');
+    } catch (err) {
+      setModalError(
+        err instanceof Error ? err.message : 'Erro de comunicação com o backend.'
+      );
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setIsMutating(true);
+    setModalError(null);
+    try {
+      if (deleteTarget.kind === 'cycle') {
+        const res = await fetch(
+          `${BACKEND_API_URL}/api/cycles/${encodeURIComponent(deleteTarget.cycle.id)}`,
+          { method: 'DELETE' }
+        );
+        if (!res.ok) {
+          setModalError(
+            await extractApiError(res, 'Não foi possível excluir o registro da conta')
+          );
+          return;
+        }
+        setAllCycles((prev) => prev.filter((c) => c.id !== deleteTarget.cycle.id));
+        setCycles((prev) => prev.filter((c) => c.id !== deleteTarget.cycle.id));
+        setBannerMessage(
+          `🗑️ Registro de "${deleteTarget.provider.name}" (${deleteTarget.cycle.reference_month}) excluído do banco de dados.`
+        );
+      } else if (deleteTarget.kind === 'provider') {
+        const res = await fetch(
+          `${BACKEND_API_URL}/api/providers/${encodeURIComponent(deleteTarget.provider.id)}`,
+          { method: 'DELETE' }
+        );
+        if (!res.ok) {
+          setModalError(
+            await extractApiError(res, 'Não foi possível excluir o provedor')
+          );
+          return;
+        }
+        const deletedId = deleteTarget.provider.id;
+        setProviders((prev) => prev.filter((p) => p.id !== deletedId));
+        setAllCycles((prev) => prev.filter((c) => c.provider_id !== deletedId));
+        setCycles((prev) => prev.filter((c) => c.provider_id !== deletedId));
+        setLogs((prev) => prev.filter((l) => l.provider_id !== deletedId));
+        setBannerMessage(
+          `🗑️ Provedor "${deleteTarget.provider.name}" e registros associados excluídos.`
+        );
+      } else {
+        const res = await fetch(
+          `${BACKEND_API_URL}/api/logs/${encodeURIComponent(deleteTarget.log.id)}`,
+          { method: 'DELETE' }
+        );
+        if (!res.ok) {
+          setModalError(await extractApiError(res, 'Não foi possível excluir o log'));
+          return;
+        }
+        setLogs((prev) => prev.filter((l) => l.id !== deleteTarget.log.id));
+        setBannerMessage('🗑️ Registro de auditoria excluído com sucesso.');
+      }
+      setDeleteTarget(null);
+    } catch (err) {
+      setModalError(
+        err instanceof Error ? err.message : 'Erro de comunicação com o backend.'
+      );
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
   return (
     <div className="min-h-screen flex flex-col bg-slate-950 text-slate-100">
       {/* Top Navbar */}
@@ -224,6 +508,9 @@ export const App: React.FC = () => {
                 onChange={(e) => setReferenceMonth(e.target.value)}
                 className="bg-transparent font-semibold text-white focus:outline-none"
               >
+                <option value="2026-12" className="bg-slate-900">
+                  2026-12 (Dezembro)
+                </option>
                 <option value="2026-11" className="bg-slate-900">
                   2026-11 (Novembro - Atual)
                 </option>
@@ -360,6 +647,10 @@ export const App: React.FC = () => {
                 allCycles={allCycles}
                 onSelectMonth={(m) => setReferenceMonth(m)}
                 onTriggerProvider={(p) => handleTriggerProvider(p)}
+                onEditCycle={openEditCycle}
+                onDeleteCycle={openDeleteCycle}
+                onEditProvider={openEditProvider}
+                onDeleteProvider={openDeleteProvider}
                 triggeringId={triggeringId}
               />
             )}
@@ -371,6 +662,8 @@ export const App: React.FC = () => {
                 selectedMonth={referenceMonth}
                 onSelectMonth={(m) => setReferenceMonth(m)}
                 onTriggerProvider={(p) => handleTriggerProvider(p)}
+                onEditCycle={openEditCycle}
+                onDeleteCycle={openDeleteCycle}
                 triggeringId={triggeringId}
               />
             )}
@@ -382,6 +675,8 @@ export const App: React.FC = () => {
                 selectedMonth={referenceMonth}
                 onSelectMonth={(m) => setReferenceMonth(m)}
                 onTriggerProvider={(p) => handleTriggerProvider(p)}
+                onEditCycle={openEditCycle}
+                onDeleteCycle={openDeleteCycle}
                 triggeringId={triggeringId}
               />
             )}
@@ -393,6 +688,8 @@ export const App: React.FC = () => {
                 onTriggerAll={() => handleTriggerProvider(undefined)}
                 onTriggerProvider={(p) => handleTriggerProvider(p)}
                 onReconcileStorage={handleReconcileStorage}
+                onEditLog={openEditLog}
+                onDeleteLog={openDeleteLog}
                 isTriggering={triggeringId !== null}
               />
             )}
@@ -419,6 +716,71 @@ export const App: React.FC = () => {
           <span>100% Free Tier (Render • GitHub Actions • Supabase • Google Drive)</span>
         </div>
       </footer>
+
+      {/* Edit & Delete Modals */}
+      {editingCycleTarget && (
+        <BillCycleEditModal
+          provider={editingCycleTarget.provider}
+          cycle={editingCycleTarget.cycle}
+          referenceMonth={editingCycleTarget.month}
+          isSaving={isMutating}
+          errorMessage={modalError}
+          onClose={() => !isMutating && setEditingCycleTarget(null)}
+          onSave={handleSaveCycle}
+        />
+      )}
+
+      {editingProvider && (
+        <ProviderEditModal
+          provider={editingProvider}
+          isSaving={isMutating}
+          errorMessage={modalError}
+          onClose={() => !isMutating && setEditingProvider(null)}
+          onSave={handleSaveProvider}
+        />
+      )}
+
+      {editingLog && (
+        <ExecutionLogEditModal
+          log={editingLog}
+          providerName={
+            providers.find((p) => p.id === editingLog.provider_id)?.name ??
+            editingLog.provider_id
+          }
+          isSaving={isMutating}
+          errorMessage={modalError}
+          onClose={() => !isMutating && setEditingLog(null)}
+          onSave={handleSaveLog}
+        />
+      )}
+
+      {deleteTarget && (
+        <DeleteConfirmModal
+          title={
+            deleteTarget.kind === 'cycle'
+              ? 'Excluir Registro de Conta / Comprovante'
+              : deleteTarget.kind === 'provider'
+                ? 'Excluir Provedor Cadastrado'
+                : 'Excluir Registro de Auditoria / Log'
+          }
+          description={
+            deleteTarget.kind === 'cycle'
+              ? `Tem certeza que deseja excluir o registro de "${deleteTarget.provider.name}" referente ao mês ${deleteTarget.cycle.reference_month}?`
+              : deleteTarget.kind === 'provider'
+                ? `Tem certeza que deseja excluir o provedor "${deleteTarget.provider.name}"?`
+                : 'Tem certeza que deseja excluir este registro de execução dos logs de auditoria?'
+          }
+          warning={
+            deleteTarget.kind === 'provider'
+              ? 'Atenção: excluir o provedor também removerá em cascata todas as faturas/comprovantes (bill_cycles) e logs associados no banco de dados.'
+              : undefined
+          }
+          isDeleting={isMutating}
+          errorMessage={modalError}
+          onClose={() => !isMutating && setDeleteTarget(null)}
+          onConfirm={handleConfirmDelete}
+        />
+      )}
     </div>
   );
 };

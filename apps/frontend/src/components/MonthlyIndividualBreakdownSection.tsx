@@ -20,6 +20,8 @@ import {
   Sparkles,
   HardDrive,
   Play,
+  Pencil,
+  Trash2,
 } from 'lucide-react';
 import {
   type BillCategory,
@@ -36,6 +38,12 @@ export interface MonthlyIndividualBreakdownSectionProps {
   selectedMonth?: string;
   onSelectMonth?: (month: string) => void;
   onTriggerProvider?: (provider: BillProviderRow) => void;
+  onEditCycle?: (
+    provider: BillProviderRow,
+    cycle: BillCycleRow | null,
+    month: string
+  ) => void;
+  onDeleteCycle?: (provider: BillProviderRow, cycle: BillCycleRow) => void;
   triggeringId?: string | null;
 }
 
@@ -47,6 +55,7 @@ const MONTH_LABELS: Record<string, string> = {
   '2026-09': 'Setembro/2026 (#6-Setembro)',
   '2026-10': 'Outubro/2026 (#7-Outubro)',
   '2026-11': 'Novembro/2026 (#8-Novembro)',
+  '2026-12': 'Dezembro/2026 (#9-Dezembro)',
 };
 
 const SHORT_MONTH_LABELS: Record<string, string> = {
@@ -57,6 +66,7 @@ const SHORT_MONTH_LABELS: Record<string, string> = {
   '2026-09': 'Set/2026',
   '2026-10': 'Out/2026',
   '2026-11': 'Nov/2026',
+  '2026-12': 'Dez/2026',
 };
 
 const CATEGORY_CONFIG: Record<
@@ -244,6 +254,8 @@ export const MonthlyIndividualBreakdownSection: React.FC<
   selectedMonth,
   onSelectMonth,
   onTriggerProvider,
+  onEditCycle,
+  onDeleteCycle,
   triggeringId,
 }) => {
   const availableMonths = useMemo(() => {
@@ -254,6 +266,7 @@ export const MonthlyIndividualBreakdownSection: React.FC<
       '2026-08',
       '2026-09',
       '2026-11',
+      '2026-12',
     ]);
     for (const c of allCycles) {
       if (c.reference_month) set.add(c.reference_month);
@@ -942,17 +955,45 @@ export const MonthlyIndividualBreakdownSection: React.FC<
                   )}
                 </div>
 
-                {onTriggerProvider && (
-                  <button
-                    type="button"
-                    onClick={() => onTriggerProvider(provider)}
-                    disabled={triggeringId === provider.id}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 disabled:opacity-50 transition-colors cursor-pointer"
-                  >
-                    <Play className="w-3 h-3" />
-                    {triggeringId === provider.id ? 'Executando...' : 'Capturar'}
-                  </button>
-                )}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {onEditCycle && (
+                    <button
+                      type="button"
+                      onClick={() => onEditCycle(provider, cycle, filterMonth)}
+                      title="Editar conta / comprovante deste mês"
+                      aria-label={`Editar ${provider.name} (${filterMonth})`}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 transition-colors cursor-pointer"
+                    >
+                      <Pencil className="w-3 h-3" />
+                      Editar
+                    </button>
+                  )}
+
+                  {onDeleteCycle && cycle && (
+                    <button
+                      type="button"
+                      onClick={() => onDeleteCycle(provider, cycle)}
+                      title="Excluir registro deste mês"
+                      aria-label={`Excluir ${provider.name} (${filterMonth})`}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-rose-950/70 text-rose-300 border border-slate-700 hover:border-rose-500/40 transition-colors cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      Excluir
+                    </button>
+                  )}
+
+                  {onTriggerProvider && (
+                    <button
+                      type="button"
+                      onClick={() => onTriggerProvider(provider)}
+                      disabled={triggeringId === provider.id}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 disabled:opacity-50 transition-colors cursor-pointer"
+                    >
+                      <Play className="w-3 h-3" />
+                      {triggeringId === provider.id ? 'Executando...' : 'Capturar'}
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           );

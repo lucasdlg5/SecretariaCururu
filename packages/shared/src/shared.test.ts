@@ -12,6 +12,10 @@ import { redactObject, sanitizeLogText } from './redactor.js';
 import {
   CreateProviderInputSchema,
   PROVIDER_TEMPLATES,
+  UpdateBillCycleInputSchema,
+  UpdateExecutionLogInputSchema,
+  UpdateProviderInputSchema,
+  UpsertBillCycleInputSchema,
   WorkflowStepsArraySchema,
 } from './index.js';
 import { formatCentsToBrl, parseBrlToCents } from './supabase.js';
@@ -189,5 +193,67 @@ describe('Zod Workflow Schemas & Seed Templates Validation', () => {
     expect(edpPrediction.predictedDueDate).toBe('2026-10-08');
     expect(edpPrediction.monthOffset).toBe(1);
     expect(edpPrediction.predictedAmountCents).toBe(19363);
+  });
+
+  it('validates manual edit & upsert Zod schemas for bill_cycles, bill_providers, and execution_logs', () => {
+    expect(
+      UpdateBillCycleInputSchema.safeParse({
+        status: 'PAID_RECONCILED',
+        amount_cents: 12990,
+        due_date: '2026-11-20',
+        receipt_drive_url: null,
+      }).success
+    ).toBe(true);
+
+    expect(
+      UpdateBillCycleInputSchema.safeParse({
+        due_date: '20/11/2026', // invalid format
+      }).success
+    ).toBe(false);
+
+    expect(
+      UpsertBillCycleInputSchema.safeParse({
+        provider_id: 'prov-agua',
+        reference_month: '2026-11',
+        status: 'PAID_RECONCILED',
+        amount_cents: 9674,
+      }).success
+    ).toBe(true);
+
+    expect(
+      UpsertBillCycleInputSchema.safeParse({
+        provider_id: 'prov-agua',
+        reference_month: '2026-13', // invalid month
+      }).success
+    ).toBe(false);
+
+    expect(
+      UpdateProviderInputSchema.safeParse({
+        name: 'Água - SAAE Jacareí',
+        category: 'AGUA',
+        trigger_day: 23,
+        due_day_default: 13,
+        is_active: true,
+      }).success
+    ).toBe(true);
+
+    expect(
+      UpdateProviderInputSchema.safeParse({
+        trigger_day: 35, // invalid day
+      }).success
+    ).toBe(false);
+
+    expect(
+      UpdateExecutionLogInputSchema.safeParse({
+        status: 'SUCCESS',
+        sanitized_message: 'Corrigido manualmente',
+      }).success
+    ).toBe(true);
+
+    expect(
+      UpdateExecutionLogInputSchema.safeParse({
+        sanitized_message: '', // empty not allowed
+      }).success
+    ).toBe(false);
   });
 });

@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { CreateProviderInputSchema, PROVIDER_TEMPLATES } from '@secretaria/shared';
+import {
+  CreateProviderInputSchema,
+  PROVIDER_TEMPLATES,
+  UpdateBillCycleInputSchema,
+  UpdateProviderInputSchema,
+} from '@secretaria/shared';
 import {
   DEMO_ALL_CYCLES,
   DEMO_CYCLES,
@@ -61,5 +66,23 @@ describe('Frontend Dashboard & Wizard State Integrity', () => {
     );
     // Agosto/2026: EDP (19363) + Comgás (4788) + Água (7942) + NJCI (13490) + Aluguel (130000) + Condomínio (22566) + IPTU (9292) = 207441 cents (R$ 2.074,41)
     expect(augustTotalCents).toBe(207441);
+  });
+
+  it('validates manual dashboard correction payloads (editing misread bill amount, clearing wrong receipt URL, updating provider)', () => {
+    const correctedCycle = UpdateBillCycleInputSchema.safeParse({
+      status: 'PDF_CAPTURED',
+      amount_cents: 12990,
+      due_date: '2026-11-20',
+      paid_at: null,
+      receipt_drive_url: null,
+    });
+    expect(correctedCycle.success).toBe(true);
+
+    const updatedProvider = UpdateProviderInputSchema.safeParse({
+      name: 'Água - SAAE Jacareí',
+      due_day_default: 13,
+      is_active: true,
+    });
+    expect(updatedProvider.success).toBe(true);
   });
 });

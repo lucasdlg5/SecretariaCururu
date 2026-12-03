@@ -17,6 +17,8 @@ import {
   Play,
   AlertTriangle,
   ShieldCheck,
+  Pencil,
+  Trash2,
 } from 'lucide-react';
 import {
   type BillCycleRow,
@@ -34,6 +36,14 @@ interface MonthlyOverviewProps {
   allCycles?: BillCycleRow[];
   onSelectMonth?: (month: string) => void;
   onTriggerProvider: (provider: BillProviderRow) => void;
+  onEditCycle?: (
+    provider: BillProviderRow,
+    cycle: BillCycleRow | null,
+    month: string
+  ) => void;
+  onDeleteCycle?: (provider: BillProviderRow, cycle: BillCycleRow) => void;
+  onEditProvider?: (provider: BillProviderRow) => void;
+  onDeleteProvider?: (provider: BillProviderRow) => void;
   triggeringId: string | null;
 }
 
@@ -90,6 +100,10 @@ export const MonthlyOverview: React.FC<MonthlyOverviewProps> = ({
   allCycles = DEMO_ALL_CYCLES,
   onSelectMonth,
   onTriggerProvider,
+  onEditCycle,
+  onDeleteCycle,
+  onEditProvider,
+  onDeleteProvider,
   triggeringId,
 }) => {
   const cycleByProvider = new Map(cycles.map((c) => [c.provider_id, c]));
@@ -205,11 +219,33 @@ export const MonthlyOverview: React.FC<MonthlyOverviewProps> = ({
                   >
                     <td className="py-4 px-6">
                       <div className="font-medium text-white flex items-center gap-2">
-                        {provider.name}
+                        <span>{provider.name}</span>
                         {!provider.is_active && (
                           <span className="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">
                             Inativo
                           </span>
+                        )}
+                        {onEditProvider && (
+                          <button
+                            type="button"
+                            onClick={() => onEditProvider(provider)}
+                            title={`Editar provedor ${provider.name}`}
+                            aria-label={`Editar provedor ${provider.name}`}
+                            className="p-1 rounded text-slate-400 hover:text-sky-300 hover:bg-slate-800 transition-colors cursor-pointer"
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                        )}
+                        {onDeleteProvider && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteProvider(provider)}
+                            title={`Excluir provedor ${provider.name}`}
+                            aria-label={`Excluir provedor ${provider.name}`}
+                            className="p-1 rounded text-slate-400 hover:text-rose-300 hover:bg-slate-800 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
                         )}
                       </div>
                       <div className="text-xs text-slate-400 mt-0.5">
@@ -272,15 +308,45 @@ export const MonthlyOverview: React.FC<MonthlyOverviewProps> = ({
                     </td>
 
                     <td className="py-4 px-6 text-right">
-                      <button
-                        type="button"
-                        onClick={() => onTriggerProvider(provider)}
-                        disabled={triggeringId === provider.id}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors cursor-pointer"
-                      >
-                        <Play className="w-3.5 h-3.5" />
-                        {triggeringId === provider.id ? 'Disparando...' : 'Executar Agora'}
-                      </button>
+                      <div className="inline-flex items-center justify-end gap-1.5 flex-wrap">
+                        {onEditCycle && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onEditCycle(provider, cycle ?? null, referenceMonth)
+                            }
+                            title="Editar conta / comprovante deste mês"
+                            aria-label={`Editar conta ${provider.name} (${referenceMonth})`}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 transition-colors cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            Editar
+                          </button>
+                        )}
+
+                        {onDeleteCycle && cycle && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteCycle(provider, cycle)}
+                            title="Excluir registro deste mês"
+                            aria-label={`Excluir registro ${provider.name} (${referenceMonth})`}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-rose-950/70 text-rose-300 border border-slate-700 hover:border-rose-500/40 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Excluir
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => onTriggerProvider(provider)}
+                          disabled={triggeringId === provider.id}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors cursor-pointer"
+                        >
+                          <Play className="w-3.5 h-3.5" />
+                          {triggeringId === provider.id ? 'Disparando...' : 'Executar Agora'}
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );
@@ -335,6 +401,8 @@ export const MonthlyOverview: React.FC<MonthlyOverviewProps> = ({
         selectedMonth={referenceMonth}
         onSelectMonth={onSelectMonth}
         onTriggerProvider={onTriggerProvider}
+        onEditCycle={onEditCycle}
+        onDeleteCycle={onDeleteCycle}
         triggeringId={triggeringId}
       />
     </div>
