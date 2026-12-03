@@ -65,7 +65,10 @@ export async function buildFastifyServer(
     deps.webhookSecret ?? process.env.TELEGRAM_WEBHOOK_SECRET ?? '';
 
   if (deps.telegramBot) {
-    const handleUpdate = webhookCallback(deps.telegramBot, 'fastify');
+    const handleUpdate = webhookCallback(deps.telegramBot, 'fastify', {
+      timeoutMilliseconds: 55_000,
+      onTimeout: 'return',
+    });
 
     app.post('/webhooks/telegram', async (request, reply) => {
       const headerToken = request.headers['x-telegram-bot-api-secret-token'];

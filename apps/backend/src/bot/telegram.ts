@@ -31,6 +31,39 @@ export const DEFAULT_DASHBOARD_URL = 'https://secretaria-cururu-dashboard.onrend
 export const INACTIVITY_THRESHOLD_MS = 60 * 60 * 1000; // 1 hour (3,600,000 ms)
 
 let lastBotInteractionAt: number | null = null;
+const PROCESSED_UPDATE_TTL_MS = 10 * 60 * 1000;
+const processedUpdateIds = new Map<number, number>();
+
+/**
+ * Checks whether a Telegram `update_id` was already processed recently (to ignore webhook retries),
+ * recording it if unseen.
+ */
+export function isDuplicateTelegramUpdate(
+  updateId: number | undefined,
+  nowMs: number = Date.now()
+): boolean {
+  if (updateId === undefined) return false;
+
+  for (const [id, seenAt] of processedUpdateIds.entries()) {
+    if (nowMs - seenAt > PROCESSED_UPDATE_TTL_MS) {
+      processedUpdateIds.delete(id);
+    }
+  }
+
+  if (processedUpdateIds.has(updateId)) {
+    return true;
+  }
+
+  processedUpdateIds.set(updateId, nowMs);
+  return false;
+}
+
+/**
+ * Clears the deduplication cache (useful for testing).
+ */
+export function clearProcessedTelegramUpdates(): void {
+  processedUpdateIds.clear();
+}
 
 /**
  * Checks whether the bot has been inactive (no user interaction) for >= 1 hour
@@ -350,6 +383,14 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
   // 1. Whitelist & 1-Hour Inactivity Welcome + Unpaid Due Dates Middleware
   // --------------------------------------------------------------------------
   bot.use(async (ctx, next) => {
+    if (isDuplicateTelegramUpdate(ctx.update?.update_id)) {
+      logger.info(
+        { updateId: ctx.update.update_id },
+        'Update duplicado do Telegram ignorado (retry de webhook)'
+      );
+      return;
+    }
+
     const chatId = ctx.chat?.id ? String(ctx.chat.id) : null;
     const username =
       ctx.from?.username ??

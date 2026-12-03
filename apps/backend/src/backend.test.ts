@@ -25,9 +25,11 @@ import { buildFastifyServer } from './server.js';
 import {
   buildReconciliationKeyboard,
   checkAndRecordBotInteraction,
+  clearProcessedTelegramUpdates,
   escapeTelegramHtml,
   escapeTelegramMarkdown,
   INACTIVITY_THRESHOLD_MS,
+  isDuplicateTelegramUpdate,
   setLastBotInteractionAt,
 } from './bot/telegram.js';
 import type { TypedSupabaseClient } from '@secretaria/shared';
@@ -1331,5 +1333,115 @@ describe('Multi-Signal Auto-Identification Confidence Engine & Google Drive OAut
       escapeTelegramHtml('2026-11_ALUGUEL_ALUGUEL_MENSAL_COMPROVANTE.pdf')
     ).toBe('2026-11_ALUGUEL_ALUGUEL_MENSAL_COMPROVANTE.pdf');
     expect(escapeTelegramHtml('<Luz & "Gás">')).toBe('&lt;Luz &amp; &quot;Gás&quot;&gt;');
+  });
+
+  it('updates existing Drive file in place and trashes extra duplicates instead of creating duplicate files', async () => {
+    const listMock = vi
+      .fn()
+      // 1st call: list root children
+      .mockResolvedValueOnce({
+        data: { files: [{ id: 'folder-nov-2026', name: '#8-Novembro/2026' }] },
+      })
+      // 2nd call: list children of #8-Novembro/2026
+      .mockResolvedValueOnce({
+        data: { files: [{ id: 'folder-nov-comp', name: 'Comprovantes' }] },
+      })
+      // 3rd call: check existing fileName inside folder-nov-comp -> 2 duplicates found!
+      .mockResolvedValueOnce({
+        data: {
+          files: [
+            {
+              id: 'drive-file-primary',
+              name: '2026-11_ALUGUEL_ALUGUEL_MENSAL_COMPROVANTE.pdf',
+              webViewLink: 'https://drive.google.com/file/d/drive-file-primary/view',
+            },
+            {
+              id: 'drive-file-dup-1',
+              name: '2026-11_ALUGUEL_ALUGUEL_MENSAL_COMPROVANTE.pdf',
+            },
+          ],
+        },
+      });
+
+    const createMock = vi.fn();
+    const updateMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        data: {
+          id: 'drive-file-primary',
+          name: '2026-11_ALUGUEL_ALUGUEL_MENSAL_COMPROVANTE.pdf',
+          webViewLink: 'https://drive.google.com/file/d/drive-file-primary/view',
+        },
+      })
+      .mockResolvedValueOnce({ data: { id: 'drive-file-dup-1' } });
+
+    const driveService = new GoogleDriveService({
+      rootFolderId: '1Xe9NditnlI8eLQl-kMZgPVoCUlvgVZ73',
+      driveClient: {
+        files: {
+          list: listMock,
+          create: createMock,
+          update: updateMock,
+        },
+      } as unknown as NonNullable<
+        ConstructorParameters<typeof GoogleDriveService>[0]
+      >['driveClient'],
+    });
+
+    const uploaded = await driveService.uploadDocument({
+      referenceMonth: '2026-11',
+      category: 'ALUGUEL',
+      providerName: 'Aluguel Mensal',
+      kind: 'COMPROVANTE',
+      extension: 'pdf',
+      mimeType: 'application/pdf',
+      buffer: Buffer.from('%PDF-1.4 receipt'),
+    });
+
+    expect(createMock).not.toHaveBeenCalled();
+    expect(updateMock).toHaveBeenCalledTimes(2);
+    expect(updateMock.mock.calls[0][0]).toMatchObject({ fileId: 'drive-file-primary' });
+    expect(updateMock.mock.calls[1][0]).toMatchObject({
+      fileId: 'drive-file-dup-1',
+      requestBody: { trashed: true },
+    });
+    expect(uploaded.fileId).toBe('drive-file-primary');
+  });
+
+  it('deduplicates concurrent reconcileBucketToGoogleDrive runs via in-flight lock and ignores duplicate Telegram update_ids', async () => {
+    let queryCount = 0;
+    const supabaseMock = {
+      from: () => ({
+        select: () => ({
+          order: async () => {
+            queryCount++;
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            return { data: [], error: null };
+          },
+        }),
+      }),
+    } as unknown as TypedSupabaseClient;
+
+    const driveService = new GoogleDriveService({
+      rootFolderId: 'root-1',
+      driveClient: {
+        files: { list: vi.fn(), create: vi.fn() },
+      } as unknown as NonNullable<
+        ConstructorParameters<typeof GoogleDriveService>[0]
+      >['driveClient'],
+      supabaseClient: supabaseMock,
+    });
+
+    const [res1, res2] = await Promise.all([
+      driveService.reconcileBucketToGoogleDrive(),
+      driveService.reconcileBucketToGoogleDrive(),
+    ]);
+    expect(queryCount).toBe(1);
+    expect(res1).toBe(res2);
+
+    clearProcessedTelegramUpdates();
+    expect(isDuplicateTelegramUpdate(998877, 1_000)).toBe(false);
+    expect(isDuplicateTelegramUpdate(998877, 2_000)).toBe(true);
+    expect(isDuplicateTelegramUpdate(998878, 2_000)).toBe(false);
   });
 });

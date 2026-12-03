@@ -197,6 +197,7 @@ export class GoogleDriveService {
   private folderCache = new Map<string, string>();
   private authMode: GoogleDriveAuthMode = 'NONE';
   private driveInitError: string | null = null;
+  private activeReconcilePromise: Promise<BucketToDriveReconcileSummary> | null = null;
 
   constructor(options?: {
     driveClient?: drive_v3.Drive;
@@ -720,6 +721,69 @@ export class GoogleDriveService {
       'Enviando documento para o Google Drive (Storage Primário)'
     );
 
+    const escapedFileName = fileName.replace(/'/g, "\\'");
+    const existingFilesRes =
+      typeof this.drive.files.update === 'function'
+        ? await this.drive.files
+            .list({
+              q: [
+                `name = '${escapedFileName}'`,
+                `'${targetFolderId}' in parents`,
+                `trashed = false`,
+              ].join(' and '),
+              fields: 'files(id, name, webViewLink)',
+              pageSize: 10,
+              supportsAllDrives: true,
+              includeItemsFromAllDrives: true,
+            })
+            .catch(() => null)
+        : null;
+
+    const existingFiles = (existingFilesRes?.data.files ?? []).filter(
+      (f): f is { id: string; name?: string | null; webViewLink?: string | null } =>
+        Boolean(f.id)
+    );
+
+    if (
+      existingFiles.length > 0 &&
+      typeof this.drive.files.update === 'function'
+    ) {
+      const primary = existingFiles[0];
+      const updated = await this.drive.files.update({
+        fileId: primary.id,
+        media: {
+          mimeType: params.mimeType,
+          body: Readable.from(params.buffer),
+        },
+        fields: 'id, name, webViewLink',
+        supportsAllDrives: true,
+      });
+
+      for (const dup of existingFiles.slice(1)) {
+        await this.drive.files
+          .update({
+            fileId: dup.id,
+            requestBody: { trashed: true },
+            supportsAllDrives: true,
+          })
+          .catch(() => undefined);
+      }
+
+      const fileId = updated.data.id ?? primary.id;
+      const webViewLink =
+        updated.data.webViewLink ??
+        primary.webViewLink ??
+        `https://drive.google.com/file/d/${fileId}/view`;
+
+      return {
+        fileId,
+        webViewLink,
+        fileName,
+        folderPath,
+        storageProvider: 'GOOGLE_DRIVE',
+      };
+    }
+
     const response = await this.drive.files.create({
       requestBody: {
         name: fileName,
@@ -861,6 +925,23 @@ export class GoogleDriveService {
    * - On FAILURE: keeps the file in the Supabase Bucket for the next 6-hour retry and logs `DRIVE_SYNC_RETRY_FAILED` in `execution_logs`.
    */
   async reconcileBucketToGoogleDrive(options?: {
+    referenceMonth?: string;
+    layout?: DriveFolderLayout;
+  }): Promise<BucketToDriveReconcileSummary> {
+    if (this.activeReconcilePromise) {
+      return this.activeReconcilePromise;
+    }
+
+    this.activeReconcilePromise = this._runReconcileBucketToGoogleDrive(options).finally(
+      () => {
+        this.activeReconcilePromise = null;
+      }
+    );
+
+    return this.activeReconcilePromise;
+  }
+
+  private async _runReconcileBucketToGoogleDrive(options?: {
     referenceMonth?: string;
     layout?: DriveFolderLayout;
   }): Promise<BucketToDriveReconcileSummary> {
