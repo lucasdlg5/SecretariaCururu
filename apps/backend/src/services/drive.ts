@@ -31,12 +31,15 @@ export interface UploadDocumentParams {
   providerId?: string | null;
 }
 
+export type GoogleDriveAuthMode = 'OAUTH2' | 'SERVICE_ACCOUNT' | 'NONE';
+
 export interface UploadedDriveFile {
   fileId: string;
   webViewLink: string;
   fileName: string;
   folderPath: string[];
   storageProvider?: 'GOOGLE_DRIVE' | 'SUPABASE_STORAGE';
+  fallbackReason?: string;
 }
 
 export interface BucketToDriveReconcileItemResult {
@@ -192,11 +195,16 @@ export class GoogleDriveService {
   private supabase?: TypedSupabaseClient;
   private supabaseBucket: string;
   private folderCache = new Map<string, string>();
+  private authMode: GoogleDriveAuthMode = 'NONE';
+  private driveInitError: string | null = null;
 
   constructor(options?: {
     driveClient?: drive_v3.Drive;
     rootFolderId?: string;
     serviceAccountJson?: string;
+    oauthClientId?: string;
+    oauthClientSecret?: string;
+    oauthRefreshToken?: string;
     supabaseClient?: TypedSupabaseClient;
     supabaseBucket?: string;
   }) {
@@ -210,37 +218,114 @@ export class GoogleDriveService {
 
     if (options?.driveClient) {
       this.drive = options.driveClient;
+      this.authMode = 'SERVICE_ACCOUNT';
       return;
     }
 
+    // Priority 1: OAuth2 Refresh Token (works on personal "Meu Drive" folders without 0-byte Service Account quota limits)
+    const oauthClientId =
+      options?.oauthClientId ?? process.env.GOOGLE_OAUTH_CLIENT_ID ?? '';
+    const oauthClientSecret =
+      options?.oauthClientSecret ?? process.env.GOOGLE_OAUTH_CLIENT_SECRET ?? '';
+    const oauthRefreshToken =
+      options?.oauthRefreshToken ?? process.env.GOOGLE_OAUTH_REFRESH_TOKEN ?? '';
+
+    if (oauthClientId && oauthClientSecret && oauthRefreshToken) {
+      const oauth2Client = new google.auth.OAuth2(
+        oauthClientId,
+        oauthClientSecret
+      );
+      oauth2Client.setCredentials({ refresh_token: oauthRefreshToken });
+      this.drive = google.drive({ version: 'v3', auth: oauth2Client });
+      this.authMode = 'OAUTH2';
+      return;
+    }
+
+    // Priority 2: Service Account JSON (or Base64)
     const rawJson =
       options?.serviceAccountJson ?? process.env.GOOGLE_SERVICE_ACCOUNT_JSON ?? '';
     if (!rawJson || rawJson.includes('"..."')) {
+      this.driveInitError =
+        'GOOGLE_OAUTH_* e GOOGLE_SERVICE_ACCOUNT_JSON ausentes ou placeholder.';
       if (this.supabase) {
         logger.warn(
-          'GOOGLE_SERVICE_ACCOUNT_JSON ausente ou placeholder: operando com fallback secundário no Supabase Storage.'
+          'Credenciais do Google Drive ausentes ou placeholder: operando com fallback secundário no Supabase Storage.'
         );
         return;
       }
       throw new Error('GOOGLE_SERVICE_ACCOUNT_JSON não configurado.');
     }
 
-    const decodedJson = rawJson.trim().startsWith('{')
-      ? rawJson
-      : Buffer.from(rawJson, 'base64').toString('utf8');
+    try {
+      const trimmed = rawJson.trim().replace(/^['"]|['"]$/g, '');
+      const decodedJson = trimmed.startsWith('{')
+        ? trimmed
+        : Buffer.from(trimmed, 'base64').toString('utf8');
 
-    const credentials = JSON.parse(decodedJson) as {
-      client_email: string;
-      private_key: string;
+      const credentials = JSON.parse(decodedJson) as {
+        client_email?: string;
+        private_key?: string;
+      };
+
+      if (!credentials.client_email || !credentials.private_key) {
+        throw new Error(
+          'JSON da Service Account incompleto (client_email ou private_key ausente).'
+        );
+      }
+
+      const normalizedKey = credentials.private_key.replace(/\\n/g, '\n');
+      const auth = new google.auth.JWT({
+        email: credentials.client_email,
+        key: normalizedKey,
+        scopes: ['https://www.googleapis.com/auth/drive'],
+      });
+
+      this.drive = google.drive({ version: 'v3', auth });
+      this.authMode = 'SERVICE_ACCOUNT';
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.driveInitError = `Falha ao inicializar GOOGLE_SERVICE_ACCOUNT_JSON: ${sanitizeLogText(msg)}`;
+      if (this.supabase) {
+        logger.error(
+          { err: this.driveInitError },
+          'Falha ao parsear credenciais do Google Drive; operando em fallback Supabase Storage'
+        );
+        return;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Returns current Google Drive authentication mode & initialization status for diagnostics.
+   */
+  getDiagnostics(): {
+    authMode: GoogleDriveAuthMode;
+    rootFolderId: string;
+    initError: string | null;
+    supabaseBucket: string;
+  } {
+    return {
+      authMode: this.authMode,
+      rootFolderId: this.rootFolderId,
+      initError: this.driveInitError,
+      supabaseBucket: this.supabaseBucket,
     };
+  }
 
-    const auth = new google.auth.JWT({
-      email: credentials.client_email,
-      key: credentials.private_key,
-      scopes: ['https://www.googleapis.com/auth/drive'],
-    });
-
-    this.drive = google.drive({ version: 'v3', auth });
+  /**
+   * Translates raw Google Drive API errors into clear, actionable Portuguese diagnostics.
+   */
+  formatDriveErrorMessage(err: unknown): string {
+    const raw = err instanceof Error ? err.message : String(err);
+    const lower = raw.toLowerCase();
+    if (
+      lower.includes('storagequotaexceeded') ||
+      lower.includes('service accounts do not have storage quota')
+    ) {
+      return 'Google Drive bloqueou upload via Service Account (quota de 0 bytes em "Meu Drive" pessoal). Configure OAuth2 (GOOGLE_OAUTH_CLIENT_ID, GOOGLE_OAUTH_CLIENT_SECRET, GOOGLE_OAUTH_REFRESH_TOKEN) ou use um Shared Drive.';
+    }
+    return sanitizeLogText(raw);
   }
 
   /**
@@ -602,7 +687,19 @@ export class GoogleDriveService {
         ? await this.resolveExistingContasMensaisPath(
             params.referenceMonth,
             params.kind
-          ).catch(() => null)
+          ).catch((resolveErr) => {
+            logger.warn(
+              {
+                err:
+                  resolveErr instanceof Error
+                    ? resolveErr.message
+                    : String(resolveErr),
+                rootFolderId: this.rootFolderId,
+              },
+              'Não foi possível detectar pasta Contas Mensais existente no Google Drive; tentando criar hierarquia padrão'
+            );
+            return null;
+          })
         : null;
 
     if (autoDetected) {
@@ -678,11 +775,12 @@ export class GoogleDriveService {
       try {
         return await this.uploadDirectlyToGoogleDrive(params, layout);
       } catch (driveErr) {
-        const errMsg =
-          driveErr instanceof Error ? driveErr.message : String(driveErr);
+        const errMsg = this.formatDriveErrorMessage(driveErr);
         logger.error(
           {
             fileName,
+            authMode: this.authMode,
+            rootFolderId: this.rootFolderId,
             err: errMsg,
           },
           'Falha ao salvar no Google Drive (Primário); acionando fallback secundário no Supabase Storage'
@@ -697,6 +795,7 @@ export class GoogleDriveService {
           fallbackFolderPath,
           fileName
         );
+        fallbackFile.fallbackReason = errMsg;
 
         await this.recordStorageAuditLog({
           cycleId: params.cycleId,
@@ -715,11 +814,15 @@ export class GoogleDriveService {
 
     // 2. SECONDARY FALLBACK STORAGE: Supabase Storage (`CururuBucket`) when Google Drive is not configured
     if (this.supabase) {
+      const reason =
+        this.driveInitError ??
+        'Credenciais do Google Drive não configuradas (GOOGLE_OAUTH_* ou GOOGLE_SERVICE_ACCOUNT_JSON).';
       logger.warn(
         {
           fileName,
           bucket: this.supabaseBucket,
           folderPath: fallbackFolderPath.join('/'),
+          reason,
         },
         'Google Drive indisponível: salvando no Supabase Storage (Fallback Secundário)'
       );
@@ -728,6 +831,7 @@ export class GoogleDriveService {
         fallbackFolderPath,
         fileName
       );
+      fallbackFile.fallbackReason = reason;
 
       await this.recordStorageAuditLog({
         cycleId: params.cycleId,
@@ -737,7 +841,7 @@ export class GoogleDriveService {
         status: 'DRIVE_FALLBACK_BUCKET',
         stepReached: 'GOOGLE_DRIVE_UPLOAD_FALLBACK',
         errorCode: 'GOOGLE_DRIVE_NOT_CONFIGURED',
-        sanitizedMessage: `Cliente Google Drive não configurado. Arquivo ${fileName} salvo temporariamente no Supabase Bucket (${this.supabaseBucket}/${fallbackFile.fileId}) e agendado para conciliação de 6 em 6 horas.`,
+        sanitizedMessage: `${reason} Arquivo ${fileName} salvo temporariamente no Supabase Bucket (${this.supabaseBucket}/${fallbackFile.fileId}) e agendado para conciliação de 6 em 6 horas.`,
       });
 
       return fallbackFile;
@@ -951,8 +1055,7 @@ export class GoogleDriveService {
             sanitizedMessage: `Conciliação 6h (Bucket -> Google Drive): ${doc.kind} (${driveFile.fileName}) migrado com sucesso para o Google Drive (ID: ${driveFile.fileId}) e removido do Supabase Bucket (${this.supabaseBucket}/${storagePath}) para liberar espaço.`,
           });
         } catch (syncErr) {
-          const errMsg =
-            syncErr instanceof Error ? syncErr.message : String(syncErr);
+          const errMsg = this.formatDriveErrorMessage(syncErr);
           summary.failedCount++;
           summary.results.push({
             cycleId: cycle.id,

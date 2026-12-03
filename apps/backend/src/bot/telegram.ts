@@ -7,7 +7,10 @@ import {
   formatReferenceMonth,
   predictDueDateFromHistory,
 } from '@secretaria/shared';
-import type { GoogleDriveService } from '../services/drive.js';
+import type {
+  GoogleDriveService,
+  UploadedDriveFile,
+} from '../services/drive.js';
 import {
   type ExtractedReceiptData,
   parseImageReceiptWithGemini,
@@ -17,7 +20,7 @@ import {
   type AttachmentReconciliationOption,
   type OpenCycleCandidate,
   buildAttachmentReconciliationOptions,
-  evaluateReceiptReconciliation,
+  evaluateAttachmentConfidence,
   getCurrentAndPreviousReferenceMonths,
 } from '../services/reconciliation.js';
 import type { GitHubActionsTriggerService } from '../services/github-trigger.js';
@@ -56,7 +59,9 @@ interface PendingFileAttachment {
   extension: string;
   extractedAmountCents: number | null;
   extractedDate: string | null;
+  dueDate: string | null;
   beneficiaryHint: string | null;
+  barcodeHash: string | null;
   activeKind: 'FATURA' | 'COMPROVANTE';
   options: AttachmentReconciliationOption[];
   createdAt: number;
@@ -69,36 +74,66 @@ export function escapeTelegramMarkdown(text: string): string {
   return text.replace(/([_*`\[])/g, '\\$1');
 }
 
-async function replySafeMarkdown(
+/**
+ * Escapes special characters for Telegram `HTML` parse_mode without mangling underscores in filenames.
+ */
+export function escapeTelegramHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+async function replySafeHtml(
   ctx: Context,
-  text: string,
+  html: string,
   extra?: Parameters<Context['reply']>[1]
 ): Promise<ReturnType<Context['reply']>> {
   try {
-    return await ctx.reply(text, { ...extra, parse_mode: 'Markdown' });
+    return await ctx.reply(html, { ...extra, parse_mode: 'HTML' });
   } catch (err) {
     logger.warn(
       { err: err instanceof Error ? err.message : String(err) },
-      'Falha ao enviar mensagem em Markdown no Telegram; reenviando em texto simples'
+      'Falha ao enviar mensagem em HTML no Telegram; reenviando em texto simples'
     );
-    return await ctx.reply(text, extra);
+    return await ctx.reply(html.replace(/<[^>]+>/g, ''), extra);
   }
 }
 
-async function editMessageSafeMarkdown(
+async function editMessageSafeHtml(
   ctx: Context,
-  text: string,
+  html: string,
   extra?: Parameters<Context['editMessageText']>[1]
 ): Promise<ReturnType<Context['editMessageText']>> {
   try {
-    return await ctx.editMessageText(text, { ...extra, parse_mode: 'Markdown' });
+    return await ctx.editMessageText(html, { ...extra, parse_mode: 'HTML' });
   } catch (err) {
     logger.warn(
       { err: err instanceof Error ? err.message : String(err) },
-      'Falha ao editar mensagem em Markdown no Telegram; reenviando em texto simples'
+      'Falha ao editar mensagem em HTML no Telegram; reenviando em texto simples'
     );
-    return await ctx.editMessageText(text, extra);
+    return await ctx.editMessageText(html.replace(/<[^>]+>/g, ''), extra);
   }
+}
+
+function formatStorageSummaryLineHtml(uploaded: UploadedDriveFile): string {
+  const safeFile = escapeTelegramHtml(uploaded.fileName);
+  const safeUrl = escapeTelegramHtml(uploaded.webViewLink);
+  if (uploaded.storageProvider === 'GOOGLE_DRIVE') {
+    const folderLabel = escapeTelegramHtml(uploaded.folderPath.join('/'));
+    return `• <b>Google Drive (${folderLabel}):</b> <a href="${safeUrl}">${safeFile}</a>`;
+  }
+
+  const lines = [
+    `• <b>Storage Temporário (Supabase Bucket — sync 6h → Drive):</b> <a href="${safeUrl}">${safeFile}</a>`,
+  ];
+  if (uploaded.fallbackReason) {
+    lines.push(
+      `• ⚠️ <b>Motivo do fallback do Google Drive:</b> ${escapeTelegramHtml(uploaded.fallbackReason)}`
+    );
+  }
+  return lines.join('\n');
 }
 
 /**
@@ -584,22 +619,29 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
   });
 
   bot.command('sincronizar', async (ctx) => {
-    await ctx.reply(
-      '🔄 *Iniciando conciliação de Storage (Supabase Bucket -> Google Drive)...*',
-      { parse_mode: 'Markdown' }
+    await replySafeHtml(
+      ctx,
+      '🔄 <b>Iniciando conciliação de Storage (Supabase Bucket → Google Drive)...</b>'
     );
     try {
+      const diag = deps.driveService.getDiagnostics();
       const summary = await deps.driveService.reconcileBucketToGoogleDrive();
-      await ctx.reply(
-        [
-          `☁️ *Conciliação Supabase Bucket -> Google Drive Concluída*`,
-          `• *Arquivos no Bucket Verificados:* ${summary.checkedItems}`,
-          `• *Migrados para o Google Drive:* ${summary.migratedCount}`,
-          `• *Removidos do Bucket (Espaço Liberado):* ${summary.removedFromBucketCount}`,
-          `• *Mantidos no Bucket para Próxima Tentativa (6h):* ${summary.failedCount}`,
-        ].join('\n'),
-        { parse_mode: 'Markdown' }
-      );
+      const firstError = summary.results.find((r) => r.errorMessage)?.errorMessage;
+      const lines = [
+        `☁️ <b>Conciliação Supabase Bucket → Google Drive Concluída</b>`,
+        `• <b>Autenticação Google Drive:</b> <code>${escapeTelegramHtml(diag.authMode)}</code> (Pasta: <code>${escapeTelegramHtml(diag.rootFolderId)}</code>)`,
+        ...(diag.initError
+          ? [`• ⚠️ <b>Diagnóstico Drive:</b> ${escapeTelegramHtml(diag.initError)}`]
+          : []),
+        `• <b>Arquivos no Bucket Verificados:</b> ${summary.checkedItems}`,
+        `• <b>Migrados para o Google Drive:</b> ${summary.migratedCount}`,
+        `• <b>Removidos do Bucket (Espaço Liberado):</b> ${summary.removedFromBucketCount}`,
+        `• <b>Mantidos no Bucket para Próxima Tentativa (6h):</b> ${summary.failedCount}`,
+        ...(firstError
+          ? [`• ❌ <b>Motivo da falha:</b> ${escapeTelegramHtml(firstError)}`]
+          : []),
+      ];
+      await replySafeHtml(ctx, lines.join('\n'));
     } catch (err) {
       logger.error({ err }, 'Falha ao executar /sincronizar no Telegram');
       await ctx.reply('⚠️ Falha ao executar a conciliação de storage.');
@@ -644,6 +686,142 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
       { parse_mode: 'Markdown' }
     );
   });
+
+  const persistAttachmentToCycle = async (params: {
+    option: AttachmentReconciliationOption;
+    docKind: 'FATURA' | 'COMPROVANTE';
+    buffer: Buffer;
+    mimeType: string;
+    extension: string;
+    extractedAmountCents: number | null;
+    extractedPaidDate: string | null;
+    extractedDueDate: string | null;
+    barcodeHash: string | null;
+  }): Promise<{
+    cycleRow: {
+      id: string;
+      provider_id: string;
+      reference_month: string;
+      status: string;
+      amount_cents: number | null;
+      due_date: string | null;
+      barcode_hash: string | null;
+    };
+    uploaded: UploadedDriveFile;
+  }> => {
+    const {
+      option,
+      docKind,
+      buffer,
+      mimeType,
+      extension,
+      extractedAmountCents,
+      extractedPaidDate,
+      extractedDueDate,
+      barcodeHash,
+    } = params;
+
+    let cycleRow: {
+      id: string;
+      provider_id: string;
+      reference_month: string;
+      status: string;
+      amount_cents: number | null;
+      due_date: string | null;
+      barcode_hash: string | null;
+    } | null = null;
+
+    if (option.cycleId) {
+      const { data: found } = await deps.supabase
+        .from('bill_cycles')
+        .select('id, provider_id, reference_month, status, amount_cents, due_date, barcode_hash')
+        .eq('id', option.cycleId)
+        .maybeSingle();
+      cycleRow = found;
+    } else {
+      const { data: existing } = await deps.supabase
+        .from('bill_cycles')
+        .select('id, provider_id, reference_month, status, amount_cents, due_date, barcode_hash')
+        .eq('provider_id', option.providerId)
+        .eq('reference_month', option.referenceMonth)
+        .maybeSingle();
+
+      if (existing) {
+        cycleRow = existing;
+      } else {
+        const { data: created, error: upsertError } = await deps.supabase
+          .from('bill_cycles')
+          .upsert(
+            {
+              provider_id: option.providerId,
+              reference_month: option.referenceMonth,
+              status: 'PENDING',
+              amount_cents: extractedAmountCents,
+              due_date: extractedDueDate ?? (docKind === 'FATURA' ? extractedPaidDate : null),
+              barcode_hash: barcodeHash,
+            },
+            { onConflict: 'provider_id,reference_month' }
+          )
+          .select('id, provider_id, reference_month, status, amount_cents, due_date, barcode_hash')
+          .single();
+
+        if (upsertError) {
+          throw new Error(`Falha ao criar ciclo da conta: ${upsertError.message}`);
+        }
+        cycleRow = created;
+      }
+    }
+
+    if (!cycleRow) {
+      throw new Error('Ciclo de fatura não encontrado.');
+    }
+
+    const uploaded = await deps.driveService.uploadDocument({
+      referenceMonth: cycleRow.reference_month,
+      category: option.providerCategory,
+      providerName: option.providerName,
+      kind: docKind,
+      extension,
+      mimeType,
+      buffer,
+      cycleId: cycleRow.id,
+      providerId: cycleRow.provider_id,
+    });
+
+    if (docKind === 'FATURA') {
+      await deps.supabase
+        .from('bill_cycles')
+        .update({
+          status: cycleRow.status === 'PAID_RECONCILED' ? 'PAID_RECONCILED' : 'PDF_CAPTURED',
+          amount_cents: extractedAmountCents ?? cycleRow.amount_cents,
+          due_date: cycleRow.due_date ?? extractedDueDate ?? extractedPaidDate,
+          barcode_hash: cycleRow.barcode_hash ?? barcodeHash,
+          invoice_drive_file_id: uploaded.fileId,
+          invoice_drive_url: uploaded.webViewLink,
+        })
+        .eq('id', cycleRow.id);
+    } else {
+      const paidAtIso =
+        extractedPaidDate && /^\d{4}-\d{2}-\d{2}$/.test(extractedPaidDate)
+          ? `${extractedPaidDate}T12:00:00.000Z`
+          : new Date().toISOString();
+
+      await deps.supabase
+        .from('bill_cycles')
+        .update({
+          status: 'PAID_RECONCILED',
+          amount_cents: extractedAmountCents ?? cycleRow.amount_cents,
+          due_date: cycleRow.due_date ?? extractedDueDate,
+          barcode_hash: cycleRow.barcode_hash ?? barcodeHash,
+          receipt_drive_file_id: uploaded.fileId,
+          receipt_drive_url: uploaded.webViewLink,
+          paid_at: paidAtIso,
+        })
+        .eq('id', cycleRow.id);
+    }
+
+    return { cycleRow, uploaded };
+  };
 
   // --------------------------------------------------------------------------
   // 4. Photo & Document Handler (Receipts & Manual Invoice Upload)
@@ -698,11 +876,15 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
         extension = 'jpg';
       }
 
-      // Extract value, date, beneficiary, and document kind (never crash on OCR/PDF parse failures)
+      // Extract multi-signal fields (amount, dates, beneficiary, CNPJ, payer, barcode, doc kind)
       let extracted: ExtractedReceiptData = {
         amountCents: null,
         paidDate: null,
+        dueDate: null,
         beneficiaryHint: null,
+        beneficiaryDocument: null,
+        payerName: null,
+        barcodeHash: null,
         documentKind: 'UNKNOWN',
         rawSummary: '',
       };
@@ -717,17 +899,18 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
         );
       }
 
-      // Query all open bill_cycles (current, previous, and extracted month if distinct) + active providers
+      // Query target-month cycles, active providers, and historical cycles for expected values
       const [currentMonth, prevMonth] = getCurrentAndPreviousReferenceMonths();
+      const referenceDateForMonth = extracted.dueDate ?? extracted.paidDate;
       const extractedMonth =
-        extracted.paidDate && /^\d{4}-\d{2}/.test(extracted.paidDate)
-          ? extracted.paidDate.slice(0, 7)
+        referenceDateForMonth && /^\d{4}-\d{2}/.test(referenceDateForMonth)
+          ? referenceDateForMonth.slice(0, 7)
           : null;
       const targetMonths = Array.from(
         new Set([currentMonth, prevMonth, ...(extractedMonth ? [extractedMonth] : [])])
       );
 
-      const [cyclesRes, activeProvidersRes] = await Promise.all([
+      const [cyclesRes, activeProvidersRes, historyRes] = await Promise.all([
         deps.supabase
           .from('bill_cycles')
           .select('*, bill_providers(name, category)')
@@ -738,91 +921,144 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
             'PENDING',
             'NOT_FOUND_YET',
             'WAITING_CAPTCHA',
+            'PAID_RECONCILED',
           ]),
         deps.supabase
           .from('bill_providers')
-          .select('id, name, category')
+          .select('id, name, category, due_day_default')
           .eq('is_active', true)
           .order('name'),
+        deps.supabase
+          .from('bill_cycles')
+          .select('provider_id, reference_month, amount_cents')
+          .order('reference_month', { ascending: false })
+          .limit(100),
       ]);
 
-      const candidates: OpenCycleCandidate[] = (cyclesRes.data ?? []).map((row) => {
-        const prov = (
-          row as unknown as {
-            bill_providers?: { name: string; category: BillCategory };
-          }
-        ).bill_providers;
-        return {
-          ...row,
-          provider_name: prov?.name ?? 'Provedor',
-          provider_category: prov?.category ?? 'OUTROS',
-        };
-      });
-
-      const pdfCapturedCycles = candidates.filter((c) => c.status === 'PDF_CAPTURED');
-      const evaluation = evaluateReceiptReconciliation(
-        extracted.amountCents,
-        pdfCapturedCycles
-      );
-
-      // Case A: Exact unique match (±R$ 0,05) for a receipt -> auto-archive and reconcile
-      if (
-        extracted.documentKind !== 'FATURA' &&
-        evaluation.kind === 'EXACT_UNIQUE_MATCH'
-      ) {
-        const matched = evaluation.matchedCycle;
-        const uploaded = await deps.driveService.uploadDocument({
-          referenceMonth: matched.reference_month,
-          category: matched.provider_category,
-          providerName: matched.provider_name,
-          kind: 'COMPROVANTE',
-          extension,
-          mimeType,
-          buffer,
-          cycleId: matched.id,
-          providerId: matched.provider_id,
-        });
-
-        await deps.supabase
-          .from('bill_cycles')
-          .update({
-            status: 'PAID_RECONCILED',
-            receipt_drive_file_id: uploaded.fileId,
-            receipt_drive_url: uploaded.webViewLink,
-            paid_at: new Date().toISOString(),
-          })
-          .eq('id', matched.id);
-
-        await replySafeMarkdown(
-          ctx,
-          [
-            `✅ *Comprovante Conciliado Automaticamente!*`,
-            `• *Conta:* ${escapeTelegramMarkdown(matched.provider_name)} (${matched.reference_month})`,
-            `• *Valor Extraído:* ${formatCentsToBrl(extracted.amountCents)}`,
-            `• *Arquivo no Drive:* [${escapeTelegramMarkdown(uploaded.fileName)}](${uploaded.webViewLink})`,
-          ].join('\n')
-        );
-        return;
+      const historicalAmountByProvider = new Map<string, number>();
+      for (const h of historyRes.data ?? []) {
+        if (
+          !historicalAmountByProvider.has(h.provider_id) &&
+          h.amount_cents !== null &&
+          h.amount_cents > 0
+        ) {
+          historicalAmountByProvider.set(h.provider_id, h.amount_cents);
+        }
       }
 
-      // Case B: Ambiguous, divergent value, boleto/fatura, or provider without an open cycle yet
+      const candidates: OpenCycleCandidate[] = (cyclesRes.data ?? [])
+        .filter((row) => {
+          if (row.status !== 'PAID_RECONCILED') return true;
+          if (extracted.documentKind === 'FATURA' && !row.invoice_drive_url) {
+            return true;
+          }
+          if (extracted.documentKind !== 'FATURA' && !row.receipt_drive_url) {
+            return true;
+          }
+          return false;
+        })
+        .map((row) => {
+          const prov = (
+            row as unknown as {
+              bill_providers?: { name: string; category: BillCategory };
+            }
+          ).bill_providers;
+          return {
+            ...row,
+            provider_name: prov?.name ?? 'Provedor',
+            provider_category: prov?.category ?? 'OUTROS',
+          };
+        });
+
       const hintText =
-        [extracted.beneficiaryHint, extracted.rawSummary].filter(Boolean).join(' ') ||
-        null;
-      const options = buildAttachmentReconciliationOptions({
+        [
+          extracted.beneficiaryHint,
+          extracted.beneficiaryDocument,
+          extracted.payerName,
+          extracted.rawSummary,
+        ]
+          .filter(Boolean)
+          .join(' ') || null;
+
+      const rawOptions = buildAttachmentReconciliationOptions({
         openCycles: candidates,
         activeProviders: activeProvidersRes.data ?? [],
+        historicalAmountByProvider,
         extractedAmountCents: extracted.amountCents,
         extractedMonth,
         fallbackMonth: extractedMonth ?? currentMonth,
         hintText,
-        maxOptions: 8,
+        maxOptions: 20,
       });
 
-      if (options.length === 0) {
-        await replySafeMarkdown(
+      const confidence = evaluateAttachmentConfidence({
+        options: rawOptions,
+        extractedAmountCents: extracted.amountCents,
+        extractedDueDate: extracted.dueDate,
+        extractedPaidDate: extracted.paidDate,
+        extractedBeneficiary: extracted.beneficiaryHint,
+        extractedBeneficiaryDocument: extracted.beneficiaryDocument,
+        extractedBarcodeHash: extracted.barcodeHash,
+        extractedDocumentKind: extracted.documentKind,
+        rawHintText: hintText,
+      });
+
+      // Case A: High confidence across indicators (CNPJ, name, barcode, amount, due day) -> auto-save without buttons
+      if (
+        confidence.decision === 'AUTO_RECONCILE' &&
+        confidence.selectedOption
+      ) {
+        const chosen = confidence.selectedOption;
+        const docKind: 'FATURA' | 'COMPROVANTE' =
+          extracted.documentKind === 'FATURA' ? 'FATURA' : 'COMPROVANTE';
+
+        const { cycleRow, uploaded } = await persistAttachmentToCycle({
+          option: chosen,
+          docKind,
+          buffer,
+          mimeType,
+          extension,
+          extractedAmountCents: extracted.amountCents,
+          extractedPaidDate: extracted.paidDate,
+          extractedDueDate: extracted.dueDate,
+          barcodeHash: extracted.barcodeHash,
+        });
+
+        const title =
+          docKind === 'FATURA'
+            ? '📄 <b>Fatura Arquivada Automaticamente!</b>'
+            : '✅ <b>Comprovante Conciliado Automaticamente!</b>';
+        const effectiveDate = extracted.paidDate ?? extracted.dueDate;
+
+        const lines = [
+          title,
+          `• <b>Conta:</b> ${escapeTelegramHtml(chosen.providerName)} (${escapeTelegramHtml(cycleRow.reference_month)})`,
+          `• <b>Valor:</b> ${escapeTelegramHtml(formatCentsToBrl(extracted.amountCents ?? cycleRow.amount_cents))}`,
+          ...(effectiveDate
+            ? [
+                `• <b>Data:</b> ${escapeTelegramHtml(effectiveDate.split('-').reverse().join('/'))}`,
+              ]
+            : []),
+          ...(confidence.matchedSignals.length > 0
+            ? [
+                `• <b>Indicadores:</b> ${escapeTelegramHtml(confidence.matchedSignals.join(', '))}`,
+              ]
+            : []),
+          formatStorageSummaryLineHtml(uploaded),
+          '',
+          `<i>Caso algum dado precise de ajuste, edite ou exclua pelo Dashboard.</i>`,
+        ];
+
+        await replySafeHtml(ctx, lines.join('\n'));
+        return;
+      }
+
+      // Case B: Low confidence, ambiguity, or large value divergence -> show confirmation buttons
+      const topOptions = confidence.rankedOptions.slice(0, 8);
+      if (topOptions.length === 0) {
+        await replySafeHtml(
           ctx,
-          `⚠️ Valor extraído: *${formatCentsToBrl(extracted.amountCents)}*, mas não há nenhuma conta ativa cadastrada para conciliar.`
+          `⚠️ Valor extraído: <b>${escapeTelegramHtml(formatCentsToBrl(extracted.amountCents))}</b>, mas não há nenhuma conta ativa cadastrada para conciliar.`
         );
         return;
       }
@@ -832,7 +1068,7 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
           ? 'COMPROVANTE'
           : extracted.documentKind === 'FATURA'
             ? 'FATURA'
-            : options[0].status === 'PDF_CAPTURED'
+            : topOptions[0].status === 'PDF_CAPTURED'
               ? 'COMPROVANTE'
               : 'FATURA';
 
@@ -843,36 +1079,43 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
         extension,
         extractedAmountCents: extracted.amountCents,
         extractedDate: extracted.paidDate,
+        dueDate: extracted.dueDate,
         beneficiaryHint: extracted.beneficiaryHint,
+        barcodeHash: extracted.barcodeHash,
         activeKind,
-        options,
+        options: topOptions,
         createdAt: Date.now(),
       });
 
-      const keyboard = buildReconciliationKeyboard(cacheId, options, activeKind);
+      const keyboard = buildReconciliationKeyboard(cacheId, topOptions, activeKind);
       const kindLabel =
         activeKind === 'COMPROVANTE'
           ? '🧾 Comprovante de Pagamento'
           : '📄 Boleto / Fatura';
 
       const messageLines = [
-        `🔎 *Confirmação de Conciliação Necessária*`,
-        `• *Tipo Detectado:* ${kindLabel}`,
-        `• *Valor Identificado:* ${formatCentsToBrl(extracted.amountCents)}`,
+        `🔎 <b>Confirmação de Conciliação Necessária</b>`,
+        ...(confidence.confirmationReason
+          ? [`• <b>Motivo:</b> ${escapeTelegramHtml(confidence.confirmationReason)}`]
+          : []),
+        `• <b>Tipo Detectado:</b> ${kindLabel}`,
+        `• <b>Valor Identificado:</b> ${escapeTelegramHtml(formatCentsToBrl(extracted.amountCents))}`,
       ];
       if (extracted.beneficiaryHint) {
         messageLines.push(
-          `• *Beneficiário/Recebedor:* ${escapeTelegramMarkdown(extracted.beneficiaryHint)}`
+          `• <b>Beneficiário/Recebedor:</b> ${escapeTelegramHtml(extracted.beneficiaryHint)}`
         );
       }
-      if (extracted.paidDate) {
-        messageLines.push(
-          `• *Data:* ${extracted.paidDate.split('-').reverse().join('/')}`
-        );
+      if (extracted.paidDate || extracted.dueDate) {
+        const displayDate = (extracted.paidDate ?? extracted.dueDate)!
+          .split('-')
+          .reverse()
+          .join('/');
+        messageLines.push(`• <b>Data:</b> ${escapeTelegramHtml(displayDate)}`);
       }
       messageLines.push(`Selecione abaixo a qual conta este documento pertence:`);
 
-      await replySafeMarkdown(ctx, messageLines.join('\n'), {
+      await replySafeHtml(ctx, messageLines.join('\n'), {
         reply_markup: keyboard,
       });
     } catch (err) {
@@ -935,108 +1178,28 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
         return;
       }
 
-      let cycleRow: {
-        id: string;
-        provider_id: string;
-        reference_month: string;
-        amount_cents: number | null;
-        due_date: string | null;
-      } | null = null;
-
-      if (option.cycleId) {
-        const { data: found } = await deps.supabase
-          .from('bill_cycles')
-          .select('id, provider_id, reference_month, amount_cents, due_date')
-          .eq('id', option.cycleId)
-          .maybeSingle();
-        cycleRow = found;
-      } else {
-        const { data: existing } = await deps.supabase
-          .from('bill_cycles')
-          .select('id, provider_id, reference_month, amount_cents, due_date')
-          .eq('provider_id', option.providerId)
-          .eq('reference_month', option.referenceMonth)
-          .maybeSingle();
-
-        if (existing) {
-          cycleRow = existing;
-        } else {
-          const { data: created, error: upsertError } = await deps.supabase
-            .from('bill_cycles')
-            .upsert(
-              {
-                provider_id: option.providerId,
-                reference_month: option.referenceMonth,
-                status: 'PENDING',
-                amount_cents: attachment.extractedAmountCents,
-                due_date: attachment.extractedDate,
-              },
-              { onConflict: 'provider_id,reference_month' }
-            )
-            .select('id, provider_id, reference_month, amount_cents, due_date')
-            .single();
-
-          if (upsertError) {
-            throw new Error(`Falha ao criar ciclo da conta: ${upsertError.message}`);
-          }
-          cycleRow = created;
-        }
-      }
-
-      if (!cycleRow) {
-        await ctx.answerCallbackQuery({
-          text: 'Ciclo de fatura não encontrado.',
-          show_alert: true,
-        });
-        return;
-      }
-
       const docKind = attachment.activeKind;
-      const uploaded = await deps.driveService.uploadDocument({
-        referenceMonth: cycleRow.reference_month,
-        category: option.providerCategory,
-        providerName: option.providerName,
-        kind: docKind,
-        extension: attachment.extension,
-        mimeType: attachment.mimeType,
+      const { cycleRow, uploaded } = await persistAttachmentToCycle({
+        option,
+        docKind,
         buffer: attachment.buffer,
-        cycleId: cycleRow.id,
-        providerId: cycleRow.provider_id,
+        mimeType: attachment.mimeType,
+        extension: attachment.extension,
+        extractedAmountCents: attachment.extractedAmountCents,
+        extractedPaidDate: attachment.extractedDate,
+        extractedDueDate: attachment.dueDate,
+        barcodeHash: attachment.barcodeHash,
       });
-
-      if (docKind === 'FATURA') {
-        await deps.supabase
-          .from('bill_cycles')
-          .update({
-            status: 'PDF_CAPTURED',
-            amount_cents: attachment.extractedAmountCents ?? cycleRow.amount_cents,
-            due_date: cycleRow.due_date ?? attachment.extractedDate,
-            invoice_drive_file_id: uploaded.fileId,
-            invoice_drive_url: uploaded.webViewLink,
-          })
-          .eq('id', cycleRow.id);
-      } else {
-        await deps.supabase
-          .from('bill_cycles')
-          .update({
-            status: 'PAID_RECONCILED',
-            amount_cents: cycleRow.amount_cents ?? attachment.extractedAmountCents,
-            receipt_drive_file_id: uploaded.fileId,
-            receipt_drive_url: uploaded.webViewLink,
-            paid_at: new Date().toISOString(),
-          })
-          .eq('id', cycleRow.id);
-      }
 
       pendingAttachmentsCache.delete(cacheId);
       await ctx.answerCallbackQuery({ text: 'Documento arquivado com sucesso!' });
-      await editMessageSafeMarkdown(
+      await editMessageSafeHtml(
         ctx,
         [
-          `✅ *${docKind === 'FATURA' ? 'Fatura Arquivada' : 'Comprovante Conciliado'} com Sucesso!*`,
-          `• *Conta:* ${escapeTelegramMarkdown(option.providerName)} (${cycleRow.reference_month})`,
-          `• *Valor:* ${formatCentsToBrl(attachment.extractedAmountCents ?? cycleRow.amount_cents)}`,
-          `• *Google Drive:* [${escapeTelegramMarkdown(uploaded.fileName)}](${uploaded.webViewLink})`,
+          `✅ <b>${docKind === 'FATURA' ? 'Fatura Arquivada' : 'Comprovante Conciliado'} com Sucesso!</b>`,
+          `• <b>Conta:</b> ${escapeTelegramHtml(option.providerName)} (${escapeTelegramHtml(cycleRow.reference_month)})`,
+          `• <b>Valor:</b> ${escapeTelegramHtml(formatCentsToBrl(attachment.extractedAmountCents ?? cycleRow.amount_cents))}`,
+          formatStorageSummaryLineHtml(uploaded),
         ].join('\n')
       );
     } catch (err) {

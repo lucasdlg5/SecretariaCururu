@@ -1,6 +1,11 @@
+import { createHash } from 'node:crypto';
 import pdfParse from 'pdf-parse';
 import { GoogleGenAI } from '@google/genai';
-import { createSanitizedLogger, parseBrlToCents } from '@secretaria/shared';
+import {
+  createSanitizedLogger,
+  parseBrlToCents,
+  sanitizeLogText,
+} from '@secretaria/shared';
 
 const logger = createSanitizedLogger('receipt-parser');
 
@@ -9,7 +14,11 @@ export type DetectedDocumentKind = 'COMPROVANTE' | 'FATURA' | 'UNKNOWN';
 export interface ExtractedReceiptData {
   amountCents: number | null;
   paidDate: string | null; // YYYY-MM-DD
+  dueDate: string | null; // YYYY-MM-DD
   beneficiaryHint: string | null;
+  beneficiaryDocument: string | null;
+  payerName: string | null;
+  barcodeHash: string | null;
   documentKind: DetectedDocumentKind;
   rawSummary: string;
 }
@@ -154,6 +163,96 @@ export function extractBeneficiaryFromText(text: string): string | null {
   return null;
 }
 
+/**
+ * Extracts explicit due date (`Data de Vencimento` / `Vencimento`) in YYYY-MM-DD.
+ */
+export function extractDueDateFromText(text: string): string | null {
+  if (!text) return null;
+  const match = text.match(
+    /(?:data\s*de\s*)?vencimento\s*[:\-]?\s*\r?\n?\s*(0[1-9]|[12]\d|3[01])\/(0[1-9]|1[0-2])\/(20\d{2})/i
+  );
+  if (!match) return null;
+  const [, day, month, year] = match;
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Extracts beneficiary CNPJ/CPF (formatted or masked, e.g. `48.***.***\/0001-6*` or `64.230.660/0001-41`).
+ */
+export function extractBeneficiaryDocumentFromText(text: string): string | null {
+  if (!text) return null;
+
+  const patterns = [
+    /documento\s+do\s+benefici[aá]rio(?:\s+final)?\s*[:\-]?\s*\r?\n?\s*([0-9.*\/-]{11,20})/i,
+    /dados\s+do\s+recebedor[\s\S]{0,180}?\bcnpj\b\s*[:\-]?\s*\r?\n?\s*([0-9.*\/-]{11,20})/i,
+    /benefici[aá]rio[\s\S]{0,140}?(\d{2}\.[0-9*]{3}\.[0-9*]{3}\/\d{4}-[0-9*]{2})/i,
+    /\bcnpj\b\s*[:\-]?\s*\r?\n?\s*(\d{2}\.[0-9*]{3}\.[0-9*]{3}\/\d{4}-[0-9*]{2})/i,
+  ];
+
+  for (const pattern of patterns) {
+    const match = text.match(pattern);
+    if (match?.[1]) {
+      return match[1].trim();
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Extracts payer full name (`Nome do pagador`, `Dados do pagador -> De`, or `Pagador: ...`).
+ */
+export function extractPayerNameFromText(text: string): string | null {
+  if (!text) return null;
+
+  const patterns = [
+    /nome\s+do\s+pagador(?:\s+final)?\s*[:\-]?\s*\r?\n?\s*([^\r\n]+)/i,
+    /dados\s+do\s+pagador[\s\S]{0,80}?\bde\b\s*[:\-]?\s*\r?\n?\s*([^\r\n]+)/i,
+    /(?:^|\r?\n)\s*pagador\s*[:\-]\s*([^\r\n]+)/i,
+  ];
+
+  for (const pattern of patterns) {
+    const match = text.match(pattern);
+    if (match?.[1]) {
+      const cleaned = match[1]
+        .replace(/\b\d{3}\.\d{3}\.\d{3}-\d{2}\b.*$/, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (cleaned.length >= 3) return cleaned;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Extracts a 44-48 digit boleto/concessionária barcode or linha digitável and returns its SHA-256 hash.
+ */
+export function extractBarcodeHashFromText(text: string): string | null {
+  if (!text) return null;
+
+  const patterns = [
+    // Standard 47-digit Brazilian bank boleto linha digitável (avoids prefixing bank code like "033-7")
+    /\b\d{5}\.\d{5}\s+\d{5}\.\d{6}\s+\d{5}\.\d{6}\s+\d\s+\d{14}\b/,
+    // Standard 48-digit utility/tax (concessionária) barcode
+    /\b\d{11}[-\s]?\d[\s.]+\d{11}[-\s]?\d[\s.]+\d{11}[-\s]?\d[\s.]+\d{11}[-\s]?\d\b/,
+    // Generic 44-48 digit contiguous/delimited barcode fallback
+    /(?<!\d)(?:\d[\s.-]*){43,47}\d(?!\d)/,
+  ];
+
+  for (const pattern of patterns) {
+    const match = text.match(pattern);
+    if (match?.[0]) {
+      const digitsOnly = match[0].replace(/\D/g, '');
+      if (digitsOnly.length >= 44 && digitsOnly.length <= 48) {
+        return createHash('sha256').update(digitsOnly).digest('hex');
+      }
+    }
+  }
+
+  return null;
+}
+
 function normalizeGeminiDocumentKind(raw?: string | null): DetectedDocumentKind {
   const normalized = (raw ?? '').trim().toUpperCase();
   if (normalized === 'COMPROVANTE' || normalized === 'FATURA') {
@@ -180,9 +279,9 @@ export async function parseDocumentWithGemini(
   const prompt = [
     'Você é um extrator financeiro de comprovantes e boletos bancários brasileiros (PIX, boleto, débito, fatura).',
     'Analise o documento e retorne APENAS um JSON válido com as chaves:',
-    '{"amount_brl": "123,45", "paid_date": "YYYY-MM-DD", "beneficiary": "nome do recebedor/beneficiário ou null", "document_kind": "COMPROVANTE | FATURA | UNKNOWN"}',
+    '{"amount_brl": "123,45", "paid_date": "YYYY-MM-DD", "due_date": "YYYY-MM-DD ou null", "beneficiary": "nome do recebedor/beneficiário ou null", "beneficiary_document": "CNPJ do beneficiário ou null", "payer_name": "nome do pagador ou null", "document_kind": "COMPROVANTE | FATURA | UNKNOWN"}',
     'Use "COMPROVANTE" para comprovantes de pagamento/PIX já efetuados e "FATURA" para boletos/faturas em aberto.',
-    'Não inclua markdown, explicações ou dados pessoais como CPF.',
+    'Não inclua markdown, explicações ou CPF do pagador.',
   ].join('\n');
 
   const response = await ai.models.generateContent({
@@ -214,7 +313,10 @@ export async function parseDocumentWithGemini(
     const parsed = JSON.parse(cleanedJson) as {
       amount_brl?: string | number | null;
       paid_date?: string | null;
+      due_date?: string | null;
       beneficiary?: string | null;
+      beneficiary_document?: string | null;
+      payer_name?: string | null;
       document_kind?: string | null;
     };
 
@@ -228,7 +330,11 @@ export async function parseDocumentWithGemini(
     return {
       amountCents,
       paidDate: parsed.paid_date ?? null,
+      dueDate: parsed.due_date ?? null,
       beneficiaryHint: parsed.beneficiary ?? null,
+      beneficiaryDocument: parsed.beneficiary_document ?? null,
+      payerName: parsed.payer_name ?? null,
+      barcodeHash: extractBarcodeHashFromText(rawText),
       documentKind: normalizeGeminiDocumentKind(parsed.document_kind),
       rawSummary: `OCR Gemini: beneficiary=${parsed.beneficiary ?? 'N/A'}`,
     };
@@ -237,7 +343,11 @@ export async function parseDocumentWithGemini(
     return {
       amountCents: extractAmountCentsFromText(rawText),
       paidDate: extractDateFromText(rawText),
+      dueDate: extractDueDateFromText(rawText),
       beneficiaryHint: extractBeneficiaryFromText(rawText),
+      beneficiaryDocument: extractBeneficiaryDocumentFromText(rawText),
+      payerName: extractPayerNameFromText(rawText),
+      barcodeHash: extractBarcodeHashFromText(rawText),
       documentKind: detectDocumentKindFromText(rawText),
       rawSummary: 'OCR Gemini fallback text extraction',
     };
@@ -273,9 +383,13 @@ export async function parsePdfReceipt(
 
   let amountCents = extractAmountCentsFromText(text);
   let paidDate = extractDateFromText(text);
+  let dueDate = extractDueDateFromText(text);
   let beneficiaryHint = extractBeneficiaryFromText(text);
+  let beneficiaryDocument = extractBeneficiaryDocumentFromText(text);
+  let payerName = extractPayerNameFromText(text);
+  let barcodeHash = extractBarcodeHashFromText(text);
   let documentKind = detectDocumentKindFromText(text);
-  let rawSummary = text.slice(0, 400).replace(/\s+/g, ' ').trim();
+  let rawSummary = sanitizeLogText(text.slice(0, 400).replace(/\s+/g, ' ').trim());
 
   const geminiKey = options?.geminiApiKey ?? process.env.GEMINI_API_KEY;
   if (amountCents === null && geminiKey) {
@@ -287,7 +401,11 @@ export async function parsePdfReceipt(
       );
       amountCents = geminiResult.amountCents ?? amountCents;
       paidDate = paidDate ?? geminiResult.paidDate;
+      dueDate = dueDate ?? geminiResult.dueDate;
       beneficiaryHint = beneficiaryHint ?? geminiResult.beneficiaryHint;
+      beneficiaryDocument = beneficiaryDocument ?? geminiResult.beneficiaryDocument;
+      payerName = payerName ?? geminiResult.payerName;
+      barcodeHash = barcodeHash ?? geminiResult.barcodeHash;
       if (documentKind === 'UNKNOWN') {
         documentKind = geminiResult.documentKind;
       }
@@ -305,7 +423,11 @@ export async function parsePdfReceipt(
   return {
     amountCents,
     paidDate,
+    dueDate,
     beneficiaryHint,
+    beneficiaryDocument,
+    payerName,
+    barcodeHash,
     documentKind,
     rawSummary,
   };

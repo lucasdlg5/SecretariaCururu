@@ -7,19 +7,25 @@ import {
 import {
   detectDocumentKindFromText,
   extractAmountCentsFromText,
+  extractBarcodeHashFromText,
+  extractBeneficiaryDocumentFromText,
   extractBeneficiaryFromText,
   extractDateFromText,
+  extractDueDateFromText,
+  extractPayerNameFromText,
   parsePdfReceipt,
 } from './services/receipt-parser.js';
 import {
   type OpenCycleCandidate,
   buildAttachmentReconciliationOptions,
+  evaluateAttachmentConfidence,
   evaluateReceiptReconciliation,
 } from './services/reconciliation.js';
 import { buildFastifyServer } from './server.js';
 import {
   buildReconciliationKeyboard,
   checkAndRecordBotInteraction,
+  escapeTelegramHtml,
   escapeTelegramMarkdown,
   INACTIVITY_THRESHOLD_MS,
   setLastBotInteractionAt,
@@ -995,5 +1001,335 @@ describe('Dashboard CRUD API Routes (Edit & Delete Cycles, Providers, and Logs)'
     });
     expect(logDel.statusCode).toBe(200);
     expect(logDel.json()).toEqual({ deletedId: 'log-1' });
+  });
+});
+
+describe('Multi-Signal Auto-Identification Confidence Engine & Google Drive OAuth2 / Diagnostics', () => {
+  const activeProviders = [
+    { id: 'prov-luz', name: 'Luz - EDP', category: 'LUZ' as const, due_day_default: 15 },
+    { id: 'prov-agua', name: 'Água - SAAE Jacareí', category: 'AGUA' as const, due_day_default: 13 },
+    { id: 'prov-net', name: 'Internet - NJCI', category: 'INTERNET' as const, due_day_default: 20 },
+    { id: 'prov-gas', name: 'Gás - Comgás', category: 'GAS' as const, due_day_default: 22 },
+    { id: 'prov-aluguel', name: 'Aluguel Mensal', category: 'ALUGUEL' as const, due_day_default: 30 },
+    { id: 'prov-condo', name: 'Condomínio Residencial', category: 'CONDOMINIO' as const, due_day_default: 10 },
+  ];
+
+  const historicalAmountByProvider = new Map<string, number>([
+    ['prov-luz', 19363],
+    ['prov-agua', 7942],
+    ['prov-net', 13490],
+    ['prov-gas', 4788],
+    ['prov-aluguel', 130000],
+    ['prov-condo', 22566],
+  ]);
+
+  const saaePixText = [
+    'Comprovante do Pix',
+    '21/11/2026 - 13:50:53',
+    'Valor pago',
+    'R$ 96,74',
+    'Dados do recebedor',
+    'Para',
+    'Saae Servico Autonomo de Agua e Esgoto de Jacarei',
+    'CNPJ',
+    '48.***.***/0001-6*',
+    'Dados do pagador',
+    'De',
+    'Pedro Armando Macedo Lopes',
+    'Código de autenticação',
+    '89BE486AF8FC3CF89814848',
+  ].join('\n');
+
+  const netJacareiText = [
+    'Comprovante de Pagamento',
+    '21/11/2026 13:53:03',
+    'Valor Pago',
+    'R$ 129,90',
+    'Código de barras',
+    '34191.09016 77981.075334 30463.150000 5 16360000013490',
+    'Data de Vencimento',
+    '20/11/2026',
+    'Nome do Beneficiário',
+    'Net Jacarei Telecon Ltda Epp',
+    'Documento do Beneficiário',
+    '50.920.230/0001-47',
+    'Nome do Beneficiário Final',
+    'Net Jacarei Telecom Ltda',
+    'Nome do pagador',
+    'Pedro Armando Macedo Lopes',
+    'Autenticação bancária',
+    'MBBMXsl19RtnvPY4mjbrPRV',
+  ].join('\n');
+
+  const aluguelReceiptText = [
+    'Comprovante de Pagamento',
+    '30/11/2026 23:27:11',
+    'Valor pago',
+    'R$ 1.439,29',
+    'Código de barras',
+    '03399.07875 31500.000000 00028.701019 1 16460000143929',
+    'Data de vencimento',
+    '30/11/2026',
+    'Nome do beneficiário',
+    'Cristina Sarturi Rosendo Corret',
+    'Documento do beneficiário',
+    '64.230.660/0001-41',
+    'Nome do pagador',
+    'Pedro Armando Macedo',
+    'Autenticação bancária',
+    'MBB49cPTMwbu8liovKRpWyP',
+  ].join('\n');
+
+  const aluguelBoletoText = [
+    '033-7 RECIBO DO PAGADOR',
+    'PAGÁVEL PREFERENCIALMENTE NO SANTANDER',
+    'Vencimento',
+    '30/11/2026',
+    'Beneficiário',
+    'CRISTINA SARTURI ROSENDO CORRETAGEM DE IMOVEIS E G - 64.230.660/0001-41',
+    'Nosso Número',
+    '287',
+    'Pagador: PEDRO ARMANDO MACEDO 479.839.258-83',
+    '033-7 03399.07875 31500.000000 00028.701019 1 16460000143929',
+    '(=) Valor do Documento',
+    '1.439,29',
+    '(=) Valor Cobrado',
+    '1.439,29',
+    'Autenticação Mecânica',
+  ].join('\n');
+
+  it('extracts due dates, beneficiary CNPJs, payer names, and identical barcodeHash across boleto + receipt', () => {
+    expect(extractDueDateFromText(saaePixText)).toBeNull();
+    expect(extractBeneficiaryDocumentFromText(saaePixText)).toBe('48.***.***/0001-6*');
+    expect(extractPayerNameFromText(saaePixText)).toBe('Pedro Armando Macedo Lopes');
+
+    expect(extractDueDateFromText(netJacareiText)).toBe('2026-11-20');
+    expect(extractBeneficiaryDocumentFromText(netJacareiText)).toBe('50.920.230/0001-47');
+    expect(extractPayerNameFromText(netJacareiText)).toBe('Pedro Armando Macedo Lopes');
+    expect(extractBarcodeHashFromText(netJacareiText)).toMatch(/^[0-9a-f]{64}$/);
+
+    const receiptBarcodeHash = extractBarcodeHashFromText(aluguelReceiptText);
+    const boletoBarcodeHash = extractBarcodeHashFromText(aluguelBoletoText);
+    expect(receiptBarcodeHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(boletoBarcodeHash).toBe(receiptBarcodeHash);
+    expect(extractDueDateFromText(aluguelBoletoText)).toBe('2026-11-30');
+    expect(extractBeneficiaryDocumentFromText(aluguelBoletoText)).toBe('64.230.660/0001-41');
+    expect(extractPayerNameFromText(aluguelBoletoText)).toBe('PEDRO ARMANDO MACEDO');
+  });
+
+  it('auto-reconciles all 4 Santander PDFs with zero buttons when indicators have high confidence', () => {
+    const cases = [
+      { text: saaePixText, expectedProvider: 'Água - SAAE Jacareí', expectedKind: 'COMPROVANTE' },
+      { text: netJacareiText, expectedProvider: 'Internet - NJCI', expectedKind: 'COMPROVANTE' },
+      { text: aluguelReceiptText, expectedProvider: 'Aluguel Mensal', expectedKind: 'COMPROVANTE' },
+      { text: aluguelBoletoText, expectedProvider: 'Aluguel Mensal', expectedKind: 'FATURA' },
+    ];
+
+    for (const c of cases) {
+      const amountCents = extractAmountCentsFromText(c.text);
+      const paidDate = extractDateFromText(c.text);
+      const dueDate = extractDueDateFromText(c.text);
+      const beneficiary = extractBeneficiaryFromText(c.text);
+      const beneficiaryDocument = extractBeneficiaryDocumentFromText(c.text);
+      const barcodeHash = extractBarcodeHashFromText(c.text);
+      const documentKind = detectDocumentKindFromText(c.text);
+
+      expect(documentKind).toBe(c.expectedKind);
+
+      const options = buildAttachmentReconciliationOptions({
+        openCycles: [],
+        activeProviders,
+        historicalAmountByProvider,
+        extractedAmountCents: amountCents,
+        extractedMonth: '2026-11',
+        fallbackMonth: '2026-11',
+        hintText: `${beneficiary ?? ''} ${beneficiaryDocument ?? ''}`,
+        maxOptions: 10,
+      });
+
+      const confidence = evaluateAttachmentConfidence({
+        options,
+        extractedAmountCents: amountCents,
+        extractedDueDate: dueDate,
+        extractedPaidDate: paidDate,
+        extractedBeneficiary: beneficiary,
+        extractedBeneficiaryDocument: beneficiaryDocument,
+        extractedBarcodeHash: barcodeHash,
+        extractedDocumentKind: documentKind,
+        rawHintText: c.text,
+      });
+
+      expect(confidence.decision).toBe('AUTO_RECONCILE');
+      expect(confidence.selectedOption?.providerName).toBe(c.expectedProvider);
+      expect(confidence.confidenceScore).toBeGreaterThanOrEqual(55);
+      expect(confidence.marginScore).toBeGreaterThanOrEqual(20);
+    }
+  });
+
+  it('shows confirmation buttons when there is a large value divergence or ambiguous/unknown indicators', () => {
+    const divergentOptions = buildAttachmentReconciliationOptions({
+      openCycles: [],
+      activeProviders,
+      historicalAmountByProvider,
+      extractedAmountCents: 40000, // R$ 400,00 vs expected R$ 1.300,00 (-69%)
+      extractedMonth: '2026-11',
+      fallbackMonth: '2026-11',
+      hintText: 'Cristina Sarturi Rosendo Corret',
+    });
+
+    const divergentConfidence = evaluateAttachmentConfidence({
+      options: divergentOptions,
+      extractedAmountCents: 40000,
+      extractedDueDate: '2026-11-30',
+      extractedPaidDate: '2026-11-30',
+      extractedBeneficiary: 'Cristina Sarturi Rosendo Corret',
+      extractedBeneficiaryDocument: '64.230.660/0001-41',
+      extractedBarcodeHash: null,
+      extractedDocumentKind: 'COMPROVANTE',
+      rawHintText: 'Cristina Sarturi Rosendo Corret',
+    });
+
+    expect(divergentConfidence.decision).toBe('NEEDS_CONFIRMATION');
+    expect(divergentConfidence.hasLargeValueDivergence).toBe(true);
+
+    const ambiguousOptions = buildAttachmentReconciliationOptions({
+      openCycles: [],
+      activeProviders,
+      historicalAmountByProvider,
+      extractedAmountCents: 15000,
+      extractedMonth: '2026-11',
+      fallbackMonth: '2026-11',
+      hintText: null,
+    });
+
+    const ambiguousConfidence = evaluateAttachmentConfidence({
+      options: ambiguousOptions,
+      extractedAmountCents: 15000,
+      extractedDueDate: null,
+      extractedPaidDate: '2026-11-18',
+      extractedBeneficiary: null,
+      extractedBeneficiaryDocument: null,
+      extractedBarcodeHash: null,
+      extractedDocumentKind: 'COMPROVANTE',
+      rawHintText: null,
+    });
+
+    expect(ambiguousConfidence.decision).toBe('NEEDS_CONFIRMATION');
+  });
+
+  it('auto-reconciles by exact barcodeHash match even without beneficiary text', () => {
+    const barcodeHash = extractBarcodeHashFromText(aluguelBoletoText)!;
+    const cycleWithBarcode: OpenCycleCandidate = {
+      id: 'cyc-aluguel-nov',
+      provider_id: 'prov-aluguel',
+      provider_name: 'Aluguel Mensal',
+      provider_category: 'ALUGUEL',
+      reference_month: '2026-11',
+      status: 'PDF_CAPTURED',
+      amount_cents: 143929,
+      due_date: '2026-11-30',
+      barcode_hash: barcodeHash,
+      invoice_drive_file_id: 'drive-1',
+      invoice_drive_url: 'https://drive/1',
+      receipt_drive_file_id: null,
+      receipt_drive_url: null,
+      attempt_count: 1,
+      last_attempt_at: null,
+      paid_at: null,
+      created_at: '',
+      updated_at: '',
+    };
+
+    const options = buildAttachmentReconciliationOptions({
+      openCycles: [cycleWithBarcode],
+      activeProviders,
+      historicalAmountByProvider,
+      extractedAmountCents: 143929,
+      extractedMonth: '2026-11',
+      fallbackMonth: '2026-11',
+      hintText: null,
+    });
+
+    const confidence = evaluateAttachmentConfidence({
+      options,
+      extractedAmountCents: 143929,
+      extractedDueDate: null,
+      extractedPaidDate: null,
+      extractedBeneficiary: null,
+      extractedBeneficiaryDocument: null,
+      extractedBarcodeHash: barcodeHash,
+      extractedDocumentKind: 'COMPROVANTE',
+      rawHintText: null,
+    });
+
+    expect(confidence.decision).toBe('AUTO_RECONCILE');
+    expect(confidence.selectedOption?.providerName).toBe('Aluguel Mensal');
+    expect(confidence.matchedSignals).toContain('Código de barras idêntico');
+  });
+
+  it('initializes GoogleDriveService in OAuth2 mode and reports actionable fallbackReason on Service Account 0-byte quota error', async () => {
+    const oauthDrive = new GoogleDriveService({
+      rootFolderId: '1Xe9NditnlI8eLQl-kMZgPVoCUlvgVZ73',
+      oauthClientId: 'test-client-id',
+      oauthClientSecret: 'test-client-secret',
+      oauthRefreshToken: 'test-refresh-token',
+    });
+    expect(oauthDrive.getDiagnostics().authMode).toBe('OAUTH2');
+    expect(oauthDrive.getDiagnostics().initError).toBeNull();
+
+    const quotaErr = new Error(
+      'Service Accounts do not have storage quota. Leverage shared drives, or use OAuth delegation instead.'
+    );
+    const supabaseUploadMock = vi.fn().mockResolvedValue({ error: null });
+    const getPublicUrlMock = vi.fn().mockReturnValue({
+      data: {
+        publicUrl:
+          'https://supabase.co/storage/v1/object/public/CururuBucket/2026-11_ALUGUEL_ALUGUEL_MENSAL_COMPROVANTE.pdf',
+      },
+    });
+
+    const fallbackDrive = new GoogleDriveService({
+      rootFolderId: '1Xe9NditnlI8eLQl-kMZgPVoCUlvgVZ73',
+      driveClient: {
+        files: {
+          list: vi.fn().mockRejectedValue(quotaErr),
+          create: vi.fn().mockRejectedValue(quotaErr),
+        },
+      } as unknown as NonNullable<
+        ConstructorParameters<typeof GoogleDriveService>[0]
+      >['driveClient'],
+      supabaseClient: {
+        storage: {
+          from: () => ({
+            upload: supabaseUploadMock,
+            getPublicUrl: getPublicUrlMock,
+          }),
+        },
+      } as unknown as TypedSupabaseClient,
+    });
+
+    const uploaded = await fallbackDrive.uploadDocument(
+      {
+        referenceMonth: '2026-11',
+        category: 'ALUGUEL',
+        providerName: 'Aluguel Mensal',
+        kind: 'COMPROVANTE',
+        extension: 'pdf',
+        mimeType: 'application/pdf',
+        buffer: Buffer.from('%PDF-1.4 dummy'),
+      },
+      'CONTAS_MENSAIS'
+    );
+
+    expect(uploaded.storageProvider).toBe('SUPABASE_STORAGE');
+    expect(uploaded.fallbackReason).toContain('OAuth2');
+    expect(uploaded.fallbackReason).toContain('Shared Drive');
+  });
+
+  it('escapes Telegram HTML without adding backslashes before underscores in filenames', () => {
+    expect(
+      escapeTelegramHtml('2026-11_ALUGUEL_ALUGUEL_MENSAL_COMPROVANTE.pdf')
+    ).toBe('2026-11_ALUGUEL_ALUGUEL_MENSAL_COMPROVANTE.pdf');
+    expect(escapeTelegramHtml('<Luz & "Gás">')).toBe('&lt;Luz &amp; &quot;Gás&quot;&gt;');
   });
 });

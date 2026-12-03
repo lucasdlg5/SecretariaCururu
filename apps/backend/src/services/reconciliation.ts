@@ -117,9 +117,44 @@ export interface AttachmentReconciliationOption {
   status: string; // CycleStatus or 'NEW_CYCLE'
   amountCents: number | null;
   matchScore: number;
+  dueDate?: string | null;
+  dueDayDefault?: number | null;
+  barcodeHash?: string | null;
+  historicalExpectedAmountCents?: number | null;
+  matchedSignals?: string[];
+  hasLargeValueDivergence?: boolean;
 }
 
-const PROVIDER_STOPWORDS = new Set(['de', 'do', 'da', 'dos', 'das', 'mensal', 'residencial']);
+export const AUTO_RECONCILE_MIN_SCORE = 55;
+export const AUTO_RECONCILE_MIN_MARGIN = 20;
+
+export interface AttachmentConfidenceResult {
+  decision: 'AUTO_RECONCILE' | 'NEEDS_CONFIRMATION';
+  selectedOption: AttachmentReconciliationOption | null;
+  confidenceScore: number;
+  marginScore: number;
+  hasLargeValueDivergence: boolean;
+  matchedSignals: string[];
+  confirmationReason: string | null;
+  rankedOptions: AttachmentReconciliationOption[];
+}
+
+const PROVIDER_STOPWORDS = new Set([
+  'de',
+  'do',
+  'da',
+  'dos',
+  'das',
+  'mensal',
+  'residencial',
+  'jacarei',
+  'sao',
+  'paulo',
+  'ltda',
+  'epp',
+  'servico',
+  'autonomo',
+]);
 
 const CATEGORY_VENDOR_ALIASES: Record<BillCategory, string[]> = {
   AGUA: ['saae', 'sabesp', 'agua', 'esgoto', 'saneamento'],
@@ -130,6 +165,27 @@ const CATEGORY_VENDOR_ALIASES: Record<BillCategory, string[]> = {
   CONDOMINIO: ['condominio', 'vista bela', 'sindico', 'condominial'],
   OUTROS: ['iptu', 'prefeitura', 'taxa de lixo', 'lixo'],
 };
+
+const KNOWN_VENDOR_DOCUMENTS: Record<BillCategory, RegExp[]> = {
+  AGUA: [/^48.{6}00016/, /^43776517/],
+  INTERNET: [/^50920230/],
+  ALUGUEL: [/^64230660/],
+  LUZ: [/^02302100/],
+  GAS: [/^61856571/],
+  CONDOMINIO: [],
+  OUTROS: [],
+};
+
+function matchesKnownVendorDocument(
+  category: BillCategory,
+  doc: string | null | undefined
+): boolean {
+  if (!doc) return false;
+  const normalized = doc.replace(/[^0-9*]/g, '');
+  if (normalized.length < 8) return false;
+  const patterns = KNOWN_VENDOR_DOCUMENTS[category] ?? [];
+  return patterns.some((re) => re.test(normalized));
+}
 
 function normalizeHintText(raw: string): string {
   return raw
@@ -178,8 +234,14 @@ export function scoreProviderMatchFromHint(
  */
 export function buildAttachmentReconciliationOptions(params: {
   openCycles: OpenCycleCandidate[];
-  activeProviders: Array<{ id: string; name: string; category: BillCategory }>;
+  activeProviders: Array<{
+    id: string;
+    name: string;
+    category: BillCategory;
+    due_day_default?: number | null;
+  }>;
   existingCyclesKeys?: Set<string>;
+  historicalAmountByProvider?: Map<string, number>;
   extractedAmountCents: number | null;
   extractedMonth: string | null;
   fallbackMonth: string;
@@ -190,12 +252,17 @@ export function buildAttachmentReconciliationOptions(params: {
     openCycles,
     activeProviders,
     existingCyclesKeys,
+    historicalAmountByProvider,
     extractedAmountCents,
     extractedMonth,
     fallbackMonth,
     hintText,
     maxOptions = 8,
   } = params;
+
+  const providerDueDayMap = new Map<string, number | null>(
+    activeProviders.map((p) => [p.id, p.due_day_default ?? null])
+  );
 
   const options: AttachmentReconciliationOption[] = [];
   const coveredProviderMonths = new Set<string>(existingCyclesKeys ?? []);
@@ -210,6 +277,11 @@ export function buildAttachmentReconciliationOptions(params: {
       referenceMonth: cycle.reference_month,
       status: cycle.status,
       amountCents: cycle.amount_cents,
+      dueDate: cycle.due_date,
+      dueDayDefault: providerDueDayMap.get(cycle.provider_id) ?? null,
+      barcodeHash: cycle.barcode_hash,
+      historicalExpectedAmountCents:
+        historicalAmountByProvider?.get(cycle.provider_id) ?? null,
       matchScore: scoreProviderMatchFromHint(
         { name: cycle.provider_name, category: cycle.provider_category },
         hintText
@@ -230,6 +302,11 @@ export function buildAttachmentReconciliationOptions(params: {
       referenceMonth: targetMonth,
       status: 'NEW_CYCLE',
       amountCents: null,
+      dueDate: null,
+      dueDayDefault: provider.due_day_default ?? null,
+      barcodeHash: null,
+      historicalExpectedAmountCents:
+        historicalAmountByProvider?.get(provider.id) ?? null,
       matchScore: scoreProviderMatchFromHint(provider, hintText),
     });
   }
@@ -263,4 +340,238 @@ export function buildAttachmentReconciliationOptions(params: {
   });
 
   return options.slice(0, maxOptions);
+}
+
+function extractDayOfMonth(isoDate: string | null | undefined): number | null {
+  if (!isoDate || !/^\d{4}-\d{2}-\d{2}/.test(isoDate)) return null;
+  const day = Number.parseInt(isoDate.slice(8, 10), 10);
+  return Number.isNaN(day) ? null : day;
+}
+
+/**
+ * Evaluates multiple document indicators (barcode hash, beneficiary CNPJ/CPF, full name & aliases,
+ * amount proximity against cycle/historical average, and due day alignment) to decide whether the bot
+ * can auto-reconcile/archive directly or must display confirmation buttons due to ambiguity or large divergence.
+ */
+export function evaluateAttachmentConfidence(params: {
+  options: AttachmentReconciliationOption[];
+  extractedAmountCents: number | null;
+  extractedDueDate: string | null;
+  extractedPaidDate: string | null;
+  extractedBeneficiary: string | null;
+  extractedBeneficiaryDocument: string | null;
+  extractedBarcodeHash: string | null;
+  extractedDocumentKind: 'COMPROVANTE' | 'FATURA' | 'UNKNOWN';
+  rawHintText: string | null;
+}): AttachmentConfidenceResult {
+  const {
+    options,
+    extractedAmountCents,
+    extractedDueDate,
+    extractedPaidDate,
+    extractedBeneficiary,
+    extractedBeneficiaryDocument,
+    extractedBarcodeHash,
+    extractedDocumentKind,
+    rawHintText,
+  } = params;
+
+  if (options.length === 0) {
+    return {
+      decision: 'NEEDS_CONFIRMATION',
+      selectedOption: null,
+      confidenceScore: 0,
+      marginScore: 0,
+      hasLargeValueDivergence: false,
+      matchedSignals: [],
+      confirmationReason: 'Nenhuma conta ativa encontrada para conciliação.',
+      rankedOptions: [],
+    };
+  }
+
+  const docDay = extractDayOfMonth(extractedDueDate ?? extractedPaidDate);
+
+  const scoredOptions: AttachmentReconciliationOption[] = options.map((opt) => {
+    let score = 0;
+    const signals: string[] = [];
+    let hasLargeDivergence = false;
+
+    // 1. Exact barcode / linha digitável SHA-256 match
+    if (
+      extractedBarcodeHash &&
+      opt.barcodeHash &&
+      extractedBarcodeHash === opt.barcodeHash
+    ) {
+      score += 100;
+      signals.push('Código de barras idêntico');
+    }
+
+    // 2. Beneficiary CNPJ / CPF match
+    if (matchesKnownVendorDocument(opt.providerCategory, extractedBeneficiaryDocument)) {
+      score += 45;
+      signals.push('CNPJ/documento do beneficiário');
+    }
+
+    // 3. Beneficiary name & vendor alias match
+    const beneficiaryScore = extractedBeneficiary
+      ? Math.min(
+          45,
+          scoreProviderMatchFromHint(
+            { name: opt.providerName, category: opt.providerCategory },
+            extractedBeneficiary
+          ) * 2
+        )
+      : 0;
+    const fallbackTextScore =
+      beneficiaryScore === 0 && rawHintText
+        ? Math.min(
+            30,
+            scoreProviderMatchFromHint(
+              { name: opt.providerName, category: opt.providerCategory },
+              rawHintText
+            )
+          )
+        : 0;
+    const nameScore = Math.max(beneficiaryScore, fallbackTextScore);
+    if (nameScore > 0) {
+      score += nameScore;
+      signals.push('Nome do beneficiário/provedor');
+    }
+
+    // 4. Amount proximity & large divergence detection
+    const expectedCents =
+      opt.amountCents ?? opt.historicalExpectedAmountCents ?? null;
+    if (
+      extractedAmountCents !== null &&
+      extractedAmountCents > 0 &&
+      expectedCents !== null &&
+      expectedCents > 0
+    ) {
+      const absDiff = Math.abs(extractedAmountCents - expectedCents);
+      const relDiff = absDiff / expectedCents;
+
+      if (absDiff <= EXACT_MATCH_TOLERANCE_CENTS) {
+        score += 35;
+        signals.push('Valor exato (±R$ 0,05)');
+      } else if (relDiff <= 0.1 || absDiff <= 1500) {
+        score += 22;
+        signals.push('Valor muito próximo ao esperado');
+      } else if (relDiff <= 0.25 || absDiff <= 3000) {
+        score += 12;
+        signals.push('Valor compatível com histórico');
+      } else if (relDiff > 0.45 && absDiff > 5000) {
+        score -= 25;
+        hasLargeDivergence = true;
+      }
+    }
+
+    // 5. Due-day alignment (±3 days)
+    const targetDay = extractDayOfMonth(opt.dueDate) ?? opt.dueDayDefault ?? null;
+    if (docDay !== null && targetDay !== null && Math.abs(docDay - targetDay) <= 3) {
+      score += 10;
+      signals.push('Data compatível com vencimento');
+    }
+
+    return {
+      ...opt,
+      matchScore: score,
+      matchedSignals: signals,
+      hasLargeValueDivergence: hasLargeDivergence,
+    };
+  });
+
+  scoredOptions.sort((a, b) => {
+    if (b.matchScore !== a.matchScore) {
+      return b.matchScore - a.matchScore;
+    }
+
+    if (extractedAmountCents !== null && extractedAmountCents > 0) {
+      const expA = a.amountCents ?? a.historicalExpectedAmountCents ?? null;
+      const expB = b.amountCents ?? b.historicalExpectedAmountCents ?? null;
+      const diffA =
+        expA !== null ? Math.abs(expA - extractedAmountCents) : Number.MAX_SAFE_INTEGER;
+      const diffB =
+        expB !== null ? Math.abs(expB - extractedAmountCents) : Number.MAX_SAFE_INTEGER;
+      if (diffA !== diffB) {
+        return diffA - diffB;
+      }
+    }
+
+    const aHasCycle = a.cycleId !== null ? 1 : 0;
+    const bHasCycle = b.cycleId !== null ? 1 : 0;
+    if (bHasCycle !== aHasCycle) {
+      return bHasCycle - aHasCycle;
+    }
+
+    return b.referenceMonth.localeCompare(a.referenceMonth);
+  });
+
+  const top = scoredOptions[0];
+  const second = scoredOptions[1];
+  const marginScore = top.matchScore - (second?.matchScore ?? 0);
+  const topHasLargeDivergence = Boolean(top.hasLargeValueDivergence);
+
+  if (topHasLargeDivergence) {
+    return {
+      decision: 'NEEDS_CONFIRMATION',
+      selectedOption: top,
+      confidenceScore: top.matchScore,
+      marginScore,
+      hasLargeValueDivergence: true,
+      matchedSignals: top.matchedSignals ?? [],
+      confirmationReason:
+        'Divergência grande entre o valor do documento e o valor esperado da conta.',
+      rankedOptions: scoredOptions,
+    };
+  }
+
+  const isExactCapturedFallback =
+    extractedDocumentKind === 'UNKNOWN' &&
+    top.status === 'PDF_CAPTURED' &&
+    (top.matchedSignals ?? []).includes('Valor exato (±R$ 0,05)') &&
+    marginScore >= AUTO_RECONCILE_MIN_MARGIN;
+
+  if (extractedDocumentKind === 'UNKNOWN' && !isExactCapturedFallback) {
+    return {
+      decision: 'NEEDS_CONFIRMATION',
+      selectedOption: top,
+      confidenceScore: top.matchScore,
+      marginScore,
+      hasLargeValueDivergence: false,
+      matchedSignals: top.matchedSignals ?? [],
+      confirmationReason:
+        'Não foi possível identificar com certeza se o arquivo é fatura ou comprovante.',
+      rankedOptions: scoredOptions,
+    };
+  }
+
+  if (
+    top.matchScore >= AUTO_RECONCILE_MIN_SCORE &&
+    marginScore >= AUTO_RECONCILE_MIN_MARGIN
+  ) {
+    return {
+      decision: 'AUTO_RECONCILE',
+      selectedOption: top,
+      confidenceScore: top.matchScore,
+      marginScore,
+      hasLargeValueDivergence: false,
+      matchedSignals: top.matchedSignals ?? [],
+      confirmationReason: null,
+      rankedOptions: scoredOptions,
+    };
+  }
+
+  return {
+    decision: 'NEEDS_CONFIRMATION',
+    selectedOption: top,
+    confidenceScore: top.matchScore,
+    marginScore,
+    hasLargeValueDivergence: false,
+    matchedSignals: top.matchedSignals ?? [],
+    confirmationReason:
+      marginScore < AUTO_RECONCILE_MIN_MARGIN
+        ? 'Ambiguidade entre duas ou mais contas candidatas.'
+        : 'Confiança insuficiente nos indicadores do documento.',
+    rankedOptions: scoredOptions,
+  };
 }
