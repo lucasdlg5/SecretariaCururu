@@ -1113,11 +1113,12 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
         extension = 'jpg';
       }
 
-      // Extract multi-signal fields (amount, dates, beneficiary, CNPJ, payer, barcode, doc kind)
+      // Extract multi-signal fields (amount, dates, reference month, beneficiary, CNPJ, payer, barcode, doc kind)
       let extracted: ExtractedReceiptData = {
         amountCents: null,
         paidDate: null,
         dueDate: null,
+        referenceMonth: null,
         beneficiaryHint: null,
         beneficiaryDocument: null,
         payerName: null,
@@ -1140,9 +1141,10 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
       const [currentMonth, prevMonth] = getCurrentAndPreviousReferenceMonths();
       const referenceDateForMonth = extracted.dueDate ?? extracted.paidDate;
       const extractedMonth =
-        referenceDateForMonth && /^\d{4}-\d{2}/.test(referenceDateForMonth)
+        extracted.referenceMonth ??
+        (referenceDateForMonth && /^\d{4}-\d{2}/.test(referenceDateForMonth)
           ? referenceDateForMonth.slice(0, 7)
-          : null;
+          : null);
       const targetMonths = Array.from(
         new Set([currentMonth, prevMonth, ...(extractedMonth ? [extractedMonth] : [])])
       );
@@ -1225,6 +1227,8 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
         historicalAmountByProvider,
         extractedAmountCents: extracted.amountCents,
         extractedMonth,
+        hasExplicitReferenceMonth: Boolean(extracted.referenceMonth),
+        extractedPaidDate: extracted.paidDate,
         fallbackMonth: extractedMonth ?? currentMonth,
         hintText,
         maxOptions: 20,

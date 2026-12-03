@@ -15,6 +15,7 @@ export interface ExtractedReceiptData {
   amountCents: number | null;
   paidDate: string | null; // YYYY-MM-DD
   dueDate: string | null; // YYYY-MM-DD
+  referenceMonth: string | null; // YYYY-MM
   beneficiaryHint: string | null;
   beneficiaryDocument: string | null;
   payerName: string | null;
@@ -83,19 +84,25 @@ export function extractDateFromText(text: string): string | null {
 export function detectDocumentKindFromText(text: string): DetectedDocumentKind {
   if (!text) return 'UNKNOWN';
 
-  const comprovantePatterns = [
+  // Comprovantes têm precedência quando apresentam cabeçalho explícito de recibo/autenticação bancária
+  const strongComprovantePatterns = [
     /comprovante\s*(?:do\s*pix|de\s*pagamento|pix|de\s*transfer|banc[aá]rio)/i,
     /autentica[cç][aã]o\s*banc[aá]ria/i,
     /c[oó]digo\s*de\s*autentica[cç][aã]o/i,
     /\bid\/transa[cç][aã]o\b/i,
     /pagamento\s*efetuado/i,
-    /valor\s*pago\b/i,
+    /data\s*(?:de|do)\s*pagamento\s*[:\-]?\s*\r?\n?\s*\d{2}[\/.]\d{2}[\/.]20\d{2}/i,
   ];
-  if (comprovantePatterns.some((re) => re.test(text))) {
+  if (strongComprovantePatterns.some((re) => re.test(text))) {
     return 'COMPROVANTE';
   }
 
   const faturaPatterns = [
+    /documento\s+auxiliar\s+da\s+nota\s+fiscal/i,
+    /\bdanfgas\b|\bdanfe\b/i,
+    /nota\s+fiscal\s*\/\s*conta\s+de/i,
+    /m[eê]s\s*(?:de\s*)?refer[eê]ncia/i,
+    /valor\s+total\s+a\s+pagar/i,
     /recibo\s*do\s*pagador/i,
     /ficha\s*de\s*compensa[cç][aã]o/i,
     /pag[aá]vel\s*preferencialmente/i,
@@ -108,6 +115,12 @@ export function detectDocumentKindFromText(text: string): DetectedDocumentKind {
   ];
   if (faturaPatterns.some((re) => re.test(text))) {
     return 'FATURA';
+  }
+
+  // Fallback fraco: só considera "valor pago" quando for rótulo de campo com valor monetário
+  // (evita falsos positivos em letras miúdas de fatura como "Sobre o valor pago após o vencimento...")
+  if (/(?:^|\r?\n)\s*valor\s*pago\s*[:\-]?\s*(?:\r?\n\s*)?R\$/i.test(text)) {
+    return 'COMPROVANTE';
   }
 
   return 'UNKNOWN';
@@ -149,7 +162,7 @@ export function extractBeneficiaryFromText(text: string): string | null {
     /nome\s+do\s+benefici[aá]rio\s+final\s*[:\-]?\s*\r?\n?\s*([^\r\n]+)/i,
     /nome\s+do\s+benefici[aá]rio\s*[:\-]?\s*\r?\n?\s*([^\r\n]+)/i,
     /dados\s+do\s+recebedor[\s\S]{0,120}?\bpara\b\s*[:\-]?\s*\r?\n?\s*([^\r\n]+)/i,
-    /(?:^|\r?\n)\s*(?:benefici[aá]rio|recebedor|favorecido|cedente)\s*[:\-]?\s*\r?\n\s*([^\r\n]+)/i,
+    /(?:^|\r?\n)\s*(?:benefici[aá]rio|recebedor|favorecido|cedente|empresa)\s*[:\-]?\s*\r?\n?\s*([^\r\n]+)/i,
   ];
 
   for (const pattern of patterns) {
@@ -166,10 +179,64 @@ export function extractBeneficiaryFromText(text: string): string | null {
 /**
  * Extracts explicit due date (`Data de Vencimento` / `Vencimento`) in YYYY-MM-DD.
  */
+const MONTH_NAME_MAP: Record<string, string> = {
+  jan: '01',
+  janeiro: '01',
+  fev: '02',
+  fevereiro: '02',
+  mar: '03',
+  marco: '03',
+  abr: '04',
+  abril: '04',
+  mai: '05',
+  maio: '05',
+  jun: '06',
+  junho: '06',
+  jul: '07',
+  julho: '07',
+  ago: '08',
+  agosto: '08',
+  set: '09',
+  setembro: '09',
+  out: '10',
+  outubro: '10',
+  nov: '11',
+  novembro: '11',
+  dez: '12',
+  dezembro: '12',
+};
+
+export function extractReferenceMonthFromText(text: string): string | null {
+  if (!text) return null;
+
+  const namedMatch = text.match(
+    /(?:m[eê]s\s*(?:de\s*)?refer[eê]ncia|m[eê]s\s*ref\.?|compet[eê]ncia|refer[eê]ncia)\s*[:.\-]?\s*\r?\n?\s*([a-zçãéêíóôú]{3,12})\s*[\/.\-]\s*(20\d{2})/i
+  );
+  if (namedMatch) {
+    const rawMonth = namedMatch[1]
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+    const monthNum = MONTH_NAME_MAP[rawMonth];
+    if (monthNum) {
+      return `${namedMatch[2]}-${monthNum}`;
+    }
+  }
+
+  const numericMatch = text.match(
+    /(?:m[eê]s\s*(?:de\s*)?refer[eê]ncia|m[eê]s\s*ref\.?|compet[eê]ncia|refer[eê]ncia)\s*[:.\-]?\s*\r?\n?\s*(0?[1-9]|1[0-2])\s*[\/.\-]\s*(20\d{2})/i
+  );
+  if (numericMatch) {
+    return `${numericMatch[2]}-${numericMatch[1].padStart(2, '0')}`;
+  }
+
+  return null;
+}
+
 export function extractDueDateFromText(text: string): string | null {
   if (!text) return null;
   const match = text.match(
-    /(?:data\s*de\s*)?vencimento\s*[:\-]?\s*\r?\n?\s*(0[1-9]|[12]\d|3[01])\/(0[1-9]|1[0-2])\/(20\d{2})/i
+    /(?:data\s*de\s*)?vencimento\s*[:\-]?\s*\r?\n?\s*(0[1-9]|[12]\d|3[01])[\/.](0[1-9]|1[0-2])[\/.](20\d{2})/i
   );
   if (!match) return null;
   const [, day, month, year] = match;
@@ -234,9 +301,10 @@ export function extractBarcodeHashFromText(text: string): string | null {
   const patterns = [
     // Standard 47-digit Brazilian bank boleto linha digitável (avoids prefixing bank code like "033-7")
     /\b\d{5}\.\d{5}\s+\d{5}\.\d{6}\s+\d{5}\.\d{6}\s+\d\s+\d{14}\b/,
-    // Standard 48-digit utility/tax (concessionária) barcode
+    // Standard 48-digit utility/tax (concessionária) barcode (delimited or contiguous from pdf-parse)
     /\b\d{11}[-\s]?\d[\s.]+\d{11}[-\s]?\d[\s.]+\d{11}[-\s]?\d[\s.]+\d{11}[-\s]?\d\b/,
-    // Generic 44-48 digit contiguous/delimited barcode fallback
+    /\b\d{47,48}\b/,
+    // Generic 44-48 digit delimited barcode fallback (excluding 44-digit NF-e chave de acesso when possible)
     /(?<!\d)(?:\d[\s.-]*){43,47}\d(?!\d)/,
   ];
 
@@ -279,7 +347,7 @@ export async function parseDocumentWithGemini(
   const prompt = [
     'Você é um extrator financeiro de comprovantes e boletos bancários brasileiros (PIX, boleto, débito, fatura).',
     'Analise o documento e retorne APENAS um JSON válido com as chaves:',
-    '{"amount_brl": "123,45", "paid_date": "YYYY-MM-DD", "due_date": "YYYY-MM-DD ou null", "beneficiary": "nome do recebedor/beneficiário ou null", "beneficiary_document": "CNPJ do beneficiário ou null", "payer_name": "nome do pagador ou null", "document_kind": "COMPROVANTE | FATURA | UNKNOWN"}',
+    '{"amount_brl": "123,45", "paid_date": "YYYY-MM-DD", "due_date": "YYYY-MM-DD ou null", "reference_month": "YYYY-MM ou null", "beneficiary": "nome do recebedor/beneficiário ou null", "beneficiary_document": "CNPJ do beneficiário ou null", "payer_name": "nome do pagador ou null", "document_kind": "COMPROVANTE | FATURA | UNKNOWN"}',
     'Use "COMPROVANTE" para comprovantes de pagamento/PIX já efetuados e "FATURA" para boletos/faturas em aberto.',
     'Não inclua markdown, explicações ou CPF do pagador.',
   ].join('\n');
@@ -314,6 +382,7 @@ export async function parseDocumentWithGemini(
       amount_brl?: string | number | null;
       paid_date?: string | null;
       due_date?: string | null;
+      reference_month?: string | null;
       beneficiary?: string | null;
       beneficiary_document?: string | null;
       payer_name?: string | null;
@@ -327,10 +396,16 @@ export async function parseDocumentWithGemini(
           ? parseBrlToCents(String(parsed.amount_brl))
           : null;
 
+    const normalizedReferenceMonth =
+      parsed.reference_month && /^\d{4}-(0[1-9]|1[0-2])$/.test(parsed.reference_month.trim())
+        ? parsed.reference_month.trim()
+        : extractReferenceMonthFromText(rawText);
+
     return {
       amountCents,
       paidDate: parsed.paid_date ?? null,
       dueDate: parsed.due_date ?? null,
+      referenceMonth: normalizedReferenceMonth,
       beneficiaryHint: parsed.beneficiary ?? null,
       beneficiaryDocument: parsed.beneficiary_document ?? null,
       payerName: parsed.payer_name ?? null,
@@ -344,6 +419,7 @@ export async function parseDocumentWithGemini(
       amountCents: extractAmountCentsFromText(rawText),
       paidDate: extractDateFromText(rawText),
       dueDate: extractDueDateFromText(rawText),
+      referenceMonth: extractReferenceMonthFromText(rawText),
       beneficiaryHint: extractBeneficiaryFromText(rawText),
       beneficiaryDocument: extractBeneficiaryDocumentFromText(rawText),
       payerName: extractPayerNameFromText(rawText),
@@ -384,6 +460,7 @@ export async function parsePdfReceipt(
   let amountCents = extractAmountCentsFromText(text);
   let paidDate = extractDateFromText(text);
   let dueDate = extractDueDateFromText(text);
+  let referenceMonth = extractReferenceMonthFromText(text);
   let beneficiaryHint = extractBeneficiaryFromText(text);
   let beneficiaryDocument = extractBeneficiaryDocumentFromText(text);
   let payerName = extractPayerNameFromText(text);
@@ -402,6 +479,7 @@ export async function parsePdfReceipt(
       amountCents = geminiResult.amountCents ?? amountCents;
       paidDate = paidDate ?? geminiResult.paidDate;
       dueDate = dueDate ?? geminiResult.dueDate;
+      referenceMonth = referenceMonth ?? geminiResult.referenceMonth;
       beneficiaryHint = beneficiaryHint ?? geminiResult.beneficiaryHint;
       beneficiaryDocument = beneficiaryDocument ?? geminiResult.beneficiaryDocument;
       payerName = payerName ?? geminiResult.payerName;
@@ -424,6 +502,7 @@ export async function parsePdfReceipt(
     amountCents,
     paidDate,
     dueDate,
+    referenceMonth,
     beneficiaryHint,
     beneficiaryDocument,
     payerName,

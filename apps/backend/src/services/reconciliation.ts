@@ -232,6 +232,25 @@ export function scoreProviderMatchFromHint(
  * that do not yet have a cycle in the target month, prioritizing beneficiary matches
  * and amount proximity.
  */
+const UTILITY_EARLY_PAYMENT_CATEGORIES = new Set<BillCategory>([
+  'LUZ',
+  'GAS',
+  'AGUA',
+]);
+
+function getPreviousReferenceMonth(referenceMonth: string): string {
+  const [yearStr, monthStr] = referenceMonth.split('-');
+  const year = Number(yearStr);
+  const month = Number(monthStr);
+  if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) {
+    return referenceMonth;
+  }
+  if (month === 1) {
+    return `${year - 1}-12`;
+  }
+  return `${year}-${String(month - 1).padStart(2, '0')}`;
+}
+
 export function buildAttachmentReconciliationOptions(params: {
   openCycles: OpenCycleCandidate[];
   activeProviders: Array<{
@@ -244,6 +263,8 @@ export function buildAttachmentReconciliationOptions(params: {
   historicalAmountByProvider?: Map<string, number>;
   extractedAmountCents: number | null;
   extractedMonth: string | null;
+  hasExplicitReferenceMonth?: boolean;
+  extractedPaidDate?: string | null;
   fallbackMonth: string;
   hintText: string | null;
   maxOptions?: number;
@@ -255,6 +276,8 @@ export function buildAttachmentReconciliationOptions(params: {
     historicalAmountByProvider,
     extractedAmountCents,
     extractedMonth,
+    hasExplicitReferenceMonth = false,
+    extractedPaidDate = null,
     fallbackMonth,
     hintText,
     maxOptions = 8,
@@ -266,8 +289,10 @@ export function buildAttachmentReconciliationOptions(params: {
 
   const options: AttachmentReconciliationOption[] = [];
   const coveredProviderMonths = new Set<string>(existingCyclesKeys ?? []);
+  const providersWithOpenCycle = new Set<string>();
 
   for (const cycle of openCycles) {
+    providersWithOpenCycle.add(cycle.provider_id);
     coveredProviderMonths.add(`${cycle.provider_id}:${cycle.reference_month}`);
     options.push({
       cycleId: cycle.id,
@@ -289,9 +314,34 @@ export function buildAttachmentReconciliationOptions(params: {
     });
   }
 
-  const targetMonth = extractedMonth ?? fallbackMonth;
+  const baseTargetMonth = extractedMonth ?? fallbackMonth;
+  const paidDay = extractDayOfMonth(extractedPaidDate);
+  const paidMonth =
+    extractedPaidDate && /^\d{4}-\d{2}/.test(extractedPaidDate)
+      ? extractedPaidDate.slice(0, 7)
+      : null;
+
   for (const provider of activeProviders) {
-    const key = `${provider.id}:${targetMonth}`;
+    // Se já há um ciclo em aberto para o provedor e o documento não trouxe mês de referência explícito,
+    // evita criar um ciclo virtual concorrente no mês seguinte (ex.: pagamento nos primeiros dias do mês).
+    if (!hasExplicitReferenceMonth && providersWithOpenCycle.has(provider.id)) {
+      continue;
+    }
+
+    let providerTargetMonth = baseTargetMonth;
+    if (
+      !hasExplicitReferenceMonth &&
+      UTILITY_EARLY_PAYMENT_CATEGORIES.has(provider.category) &&
+      paidDay !== null &&
+      paidDay >= 1 &&
+      paidDay <= 10 &&
+      paidMonth &&
+      baseTargetMonth === paidMonth
+    ) {
+      providerTargetMonth = getPreviousReferenceMonth(paidMonth);
+    }
+
+    const key = `${provider.id}:${providerTargetMonth}`;
     if (coveredProviderMonths.has(key)) continue;
 
     options.push({
@@ -299,7 +349,7 @@ export function buildAttachmentReconciliationOptions(params: {
       providerId: provider.id,
       providerName: provider.name,
       providerCategory: provider.category,
-      referenceMonth: targetMonth,
+      referenceMonth: providerTargetMonth,
       status: 'NEW_CYCLE',
       amountCents: null,
       dueDate: null,

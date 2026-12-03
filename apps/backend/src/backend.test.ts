@@ -13,6 +13,7 @@ import {
   extractDateFromText,
   extractDueDateFromText,
   extractPayerNameFromText,
+  extractReferenceMonthFromText,
   parsePdfReceipt,
 } from './services/receipt-parser.js';
 import {
@@ -1492,5 +1493,196 @@ describe('Multi-Signal Auto-Identification Confidence Engine & Google Drive OAut
 
     expect(confidence.decision).toBe('AUTO_RECONCILE');
     expect(confidence.selectedOption?.providerName).toBe('Água - Sabesp');
+  });
+
+  it('correctly classifies Comgás DANFGAS invoice (with "valor pago" fine print) as FATURA for nov/2026 and routes Dec 3 Santander receipt back to 2026-11', () => {
+    const comgasDanfgasText = `
+Companhia de Gás de São Paulo
+COMGAS
+CNPJ 61.856.571/0006-21
+DOCUMENTO AUXILIAR DA NOTA FISCAL ELETRÔNICA DO GÁS - DANFGAS
+CHAVE DE ACESSO
+3526 1161 8565 7100 0621 7600 1001 2721 0110 9474 3373
+Vencimento
+01.12.2026
+Mês Ref. nov/2026
+Valor total
+R$28,44
+836500000002284400577417004937615005006773021305
+O pagamento desta conta não quita débitos anteriores. Sobre o valor pago após o vencimento incidirá multa de 2% e juros de mora de 0,033% ao dia.
+Valor Total a Pagar
+R$28,44
+Vencimento
+01.12.2026
+Mês de Referência
+nov/2026
+NOTA FISCAL / CONTA DE GÁS
+`;
+
+    const comgasReceiptText = `
+Comprovante de Pagamento
+03/12/2026 - 09:05:19
+Empresa:
+COMGAS CIA DE GAS DE SP
+Convenio de Arrecadacao:
+00330154001004001308
+Codigo de Barras:
+83650000000-2 28440057741-7 00493761500-5 00677302130-5
+Data de Pagamento:
+03/12/2026
+Valor:
+R$ 28,44
+Canal:
+Mobile Banking
+Autenticacao:
+MBB0ekQfhlPTEkc6tSHo7pS
+Central de Atendimento Santander
+Comprovante de Pagamento1/1
+`;
+
+    // 1. Verificar extração da DANFGAS Comgás
+    const danfgasKind = detectDocumentKindFromText(comgasDanfgasText);
+    const danfgasRefMonth = extractReferenceMonthFromText(comgasDanfgasText);
+    const danfgasDueDate = extractDueDateFromText(comgasDanfgasText);
+    const danfgasAmount = extractAmountCentsFromText(comgasDanfgasText);
+    const danfgasCnpj = extractBeneficiaryDocumentFromText(comgasDanfgasText);
+    const danfgasBarcodeHash = extractBarcodeHashFromText(comgasDanfgasText);
+
+    expect(danfgasKind).toBe('FATURA');
+    expect(danfgasRefMonth).toBe('2026-11');
+    expect(danfgasDueDate).toBe('2026-12-01');
+    expect(danfgasAmount).toBe(2844);
+    expect(danfgasCnpj).toBe('61.856.571/0006-21');
+    expect(danfgasBarcodeHash).not.toBeNull();
+
+    // 2. Verificar extração do comprovante Santander (mesmo código de barras, empresa e data)
+    const receiptKind = detectDocumentKindFromText(comgasReceiptText);
+    const receiptRefMonth = extractReferenceMonthFromText(comgasReceiptText);
+    const receiptPaidDate = extractDateFromText(comgasReceiptText);
+    const receiptAmount = extractAmountCentsFromText(comgasReceiptText);
+    const receiptBeneficiary = extractBeneficiaryFromText(comgasReceiptText);
+    const receiptBarcodeHash = extractBarcodeHashFromText(comgasReceiptText);
+
+    expect(receiptKind).toBe('COMPROVANTE');
+    expect(receiptRefMonth).toBeNull();
+    expect(receiptPaidDate).toBe('2026-12-03');
+    expect(receiptAmount).toBe(2844);
+    expect(receiptBeneficiary).toBe('COMGAS CIA DE GAS DE SP');
+    expect(receiptBarcodeHash).toBe(danfgasBarcodeHash);
+
+    const gasProviders = [
+      { id: 'prov-gas', name: 'Gás - Comgás', category: 'GAS' as const, due_day_default: 1 },
+      { id: 'prov-luz', name: 'Luz - EDP', category: 'LUZ' as const, due_day_default: 15 },
+    ];
+
+    // 3. Arquivamento da DANFGAS -> Gás - Comgás (2026-11)
+    const invoiceOptions = buildAttachmentReconciliationOptions({
+      openCycles: [],
+      activeProviders: gasProviders,
+      extractedAmountCents: danfgasAmount,
+      extractedMonth: danfgasRefMonth,
+      hasExplicitReferenceMonth: Boolean(danfgasRefMonth),
+      extractedPaidDate: null,
+      fallbackMonth: '2026-12',
+      hintText: `COMGAS ${danfgasCnpj} ${comgasDanfgasText}`,
+    });
+
+    const invoiceConfidence = evaluateAttachmentConfidence({
+      options: invoiceOptions,
+      extractedAmountCents: danfgasAmount,
+      extractedDueDate: danfgasDueDate,
+      extractedPaidDate: null,
+      extractedBeneficiary: 'COMGAS',
+      extractedBeneficiaryDocument: danfgasCnpj,
+      extractedBarcodeHash: danfgasBarcodeHash,
+      extractedDocumentKind: danfgasKind,
+      rawHintText: comgasDanfgasText,
+    });
+
+    expect(invoiceConfidence.decision).toBe('AUTO_RECONCILE');
+    expect(invoiceConfidence.selectedOption?.providerName).toBe('Gás - Comgás');
+    expect(invoiceConfidence.selectedOption?.referenceMonth).toBe('2026-11');
+
+    // 4a. Comprovante com ciclo de novembro em aberto -> não cria ciclo virtual em 2026-12 e concilia em 2026-11
+    const openNovCycle: OpenCycleCandidate = {
+      id: 'cycle-gas-nov',
+      provider_id: 'prov-gas',
+      provider_name: 'Gás - Comgás',
+      provider_category: 'GAS',
+      reference_month: '2026-11',
+      status: 'PDF_CAPTURED',
+      amount_cents: 2844,
+      due_date: '2026-12-01',
+      barcode_hash: danfgasBarcodeHash,
+      invoice_drive_file_id: 'drive-gas-nov',
+      invoice_drive_url: 'https://drive/gas-nov',
+      receipt_drive_file_id: null,
+      receipt_drive_url: null,
+      attempt_count: 1,
+      last_attempt_at: null,
+      paid_at: null,
+      created_at: '',
+      updated_at: '',
+    };
+
+    const receiptWithOpenCycleOptions = buildAttachmentReconciliationOptions({
+      openCycles: [openNovCycle],
+      activeProviders: gasProviders,
+      extractedAmountCents: receiptAmount,
+      extractedMonth: '2026-12',
+      hasExplicitReferenceMonth: false,
+      extractedPaidDate: receiptPaidDate,
+      fallbackMonth: '2026-12',
+      hintText: `${receiptBeneficiary} ${comgasReceiptText}`,
+    });
+
+    expect(
+      receiptWithOpenCycleOptions.filter((o) => o.providerId === 'prov-gas')
+    ).toHaveLength(1);
+
+    const receiptWithOpenCycleConfidence = evaluateAttachmentConfidence({
+      options: receiptWithOpenCycleOptions,
+      extractedAmountCents: receiptAmount,
+      extractedDueDate: null,
+      extractedPaidDate: receiptPaidDate,
+      extractedBeneficiary: receiptBeneficiary,
+      extractedBeneficiaryDocument: null,
+      extractedBarcodeHash: receiptBarcodeHash,
+      extractedDocumentKind: receiptKind,
+      rawHintText: comgasReceiptText,
+    });
+
+    expect(receiptWithOpenCycleConfidence.decision).toBe('AUTO_RECONCILE');
+    expect(receiptWithOpenCycleConfidence.selectedOption?.cycleId).toBe('cycle-gas-nov');
+    expect(receiptWithOpenCycleConfidence.selectedOption?.referenceMonth).toBe('2026-11');
+
+    // 4b. Comprovante enviado no início do mês (03/12) sem ciclo aberto prévio -> utilidade desloca para 2026-11
+    const receiptNoOpenCycleOptions = buildAttachmentReconciliationOptions({
+      openCycles: [],
+      activeProviders: gasProviders,
+      historicalAmountByProvider: new Map([['prov-gas', 2844]]),
+      extractedAmountCents: receiptAmount,
+      extractedMonth: '2026-12',
+      hasExplicitReferenceMonth: false,
+      extractedPaidDate: receiptPaidDate,
+      fallbackMonth: '2026-12',
+      hintText: `${receiptBeneficiary} ${comgasReceiptText}`,
+    });
+
+    const receiptNoOpenCycleConfidence = evaluateAttachmentConfidence({
+      options: receiptNoOpenCycleOptions,
+      extractedAmountCents: receiptAmount,
+      extractedDueDate: null,
+      extractedPaidDate: receiptPaidDate,
+      extractedBeneficiary: receiptBeneficiary,
+      extractedBeneficiaryDocument: null,
+      extractedBarcodeHash: receiptBarcodeHash,
+      extractedDocumentKind: receiptKind,
+      rawHintText: comgasReceiptText,
+    });
+
+    expect(receiptNoOpenCycleConfidence.decision).toBe('AUTO_RECONCILE');
+    expect(receiptNoOpenCycleConfidence.selectedOption?.providerName).toBe('Gás - Comgás');
+    expect(receiptNoOpenCycleConfidence.selectedOption?.referenceMonth).toBe('2026-11');
   });
 });
