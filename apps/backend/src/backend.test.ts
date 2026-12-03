@@ -28,8 +28,11 @@ import {
   clearProcessedTelegramUpdates,
   escapeTelegramHtml,
   escapeTelegramMarkdown,
+  formatFriendlyCycleStatus,
+  formatFriendlyMonthLabel,
   INACTIVITY_THRESHOLD_MS,
   isDuplicateTelegramUpdate,
+  resolveStatusReferenceMonth,
   setLastBotInteractionAt,
 } from './bot/telegram.js';
 import type { TypedSupabaseClient } from '@secretaria/shared';
@@ -1443,5 +1446,51 @@ describe('Multi-Signal Auto-Identification Confidence Engine & Google Drive OAut
     expect(isDuplicateTelegramUpdate(998877, 1_000)).toBe(false);
     expect(isDuplicateTelegramUpdate(998877, 2_000)).toBe(true);
     expect(isDuplicateTelegramUpdate(998878, 2_000)).toBe(false);
+  });
+
+  it('resolves friendly /status months, human-friendly status labels, and matches Água - Sabesp for SAAE Pix', () => {
+    const decNow = new Date('2026-12-03T12:00:00Z');
+    expect(resolveStatusReferenceMonth('2026-11', decNow)).toBe('2026-11');
+    expect(resolveStatusReferenceMonth('11', decNow)).toBe('2026-11');
+    expect(resolveStatusReferenceMonth('novembro', decNow)).toBe('2026-11');
+    expect(resolveStatusReferenceMonth('nov', decNow)).toBe('2026-11');
+    expect(resolveStatusReferenceMonth(undefined, decNow)).toBe('2026-12');
+
+    expect(formatFriendlyMonthLabel('2026-11')).toBe('Novembro/2026');
+    expect(formatFriendlyCycleStatus('PAID_RECONCILED')).toBe('Pago');
+    expect(formatFriendlyCycleStatus('PDF_CAPTURED')).toBe('Fatura pronta (em aberto)');
+    expect(formatFriendlyCycleStatus('MANUAL_REQUIRED')).toBe('Envio manual pendente');
+
+    const providersWithSabespName = [
+      { id: 'prov-luz', name: 'Luz - EDP', category: 'LUZ' as const, due_day_default: 15 },
+      { id: 'prov-agua', name: 'Água - Sabesp', category: 'AGUA' as const, due_day_default: 18 },
+      { id: 'prov-net', name: 'Internet - NJCI', category: 'INTERNET' as const, due_day_default: 20 },
+      { id: 'prov-aluguel', name: 'Aluguel Mensal', category: 'ALUGUEL' as const, due_day_default: 30 },
+    ];
+
+    const options = buildAttachmentReconciliationOptions({
+      openCycles: [],
+      activeProviders: providersWithSabespName,
+      historicalAmountByProvider: new Map([['prov-agua', 7942]]),
+      extractedAmountCents: 9674,
+      extractedMonth: '2026-11',
+      fallbackMonth: '2026-11',
+      hintText: 'Saae Servico Autonomo de Agua e Esgoto de Jacarei 48.***.***/0001-6*',
+    });
+
+    const confidence = evaluateAttachmentConfidence({
+      options,
+      extractedAmountCents: 9674,
+      extractedDueDate: null,
+      extractedPaidDate: '2026-11-21',
+      extractedBeneficiary: 'Saae Servico Autonomo de Agua e Esgoto de Jacarei',
+      extractedBeneficiaryDocument: '48.***.***/0001-6*',
+      extractedBarcodeHash: null,
+      extractedDocumentKind: 'COMPROVANTE',
+      rawHintText: saaePixText,
+    });
+
+    expect(confidence.decision).toBe('AUTO_RECONCILE');
+    expect(confidence.selectedOption?.providerName).toBe('Água - Sabesp');
   });
 });

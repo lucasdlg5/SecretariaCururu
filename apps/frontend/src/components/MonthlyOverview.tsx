@@ -21,9 +21,11 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
+  type BillCategory,
   type BillCycleRow,
   type BillProviderRow,
   type CycleStatus,
+  type ProviderMode,
   formatCentsToBrl,
 } from '@secretaria/shared';
 import { DEMO_ALL_CYCLES, DEMO_MONTHLY_HISTORY } from '../lib/supabase.js';
@@ -47,48 +49,71 @@ interface MonthlyOverviewProps {
   triggeringId: string | null;
 }
 
+const MODE_LABEL: Record<ProviderMode, string> = {
+  WEB_AUTOMATION: '🤖 Automático',
+  MANUAL_REMINDER: '✋ Manual',
+  EMAIL_WATCH: '📧 E-mail',
+};
+
+const CATEGORY_LABEL: Record<BillCategory, string> = {
+  LUZ: '⚡ Energia',
+  AGUA: '💧 Água',
+  INTERNET: '🌐 Internet',
+  GAS: '🔥 Gás',
+  CONDOMINIO: '🏢 Condomínio',
+  ALUGUEL: '🏠 Aluguel',
+  OUTROS: '🧾 Outros',
+};
+
+function formatDateBr(iso?: string | null): string {
+  if (!iso) return '';
+  const clean = iso.slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) return iso;
+  return clean.split('-').reverse().join('/');
+}
+
 const STATUS_BADGE: Record<
   CycleStatus,
   { label: string; classes: string; icon: React.ReactNode }
 > = {
   PAID_RECONCILED: {
-    label: 'Pago & Conciliado',
+    label: 'Pago',
     classes: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
     icon: <CheckCircle2 className="w-3.5 h-3.5" />,
   },
   PDF_CAPTURED: {
-    label: 'Fatura Capturada (Aberto)',
+    label: 'Fatura pronta',
     classes: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
     icon: <FileText className="w-3.5 h-3.5" />,
   },
   WAITING_CAPTCHA: {
-    label: 'Aguardando CAPTCHA (Telegram)',
+    label: 'Resolver CAPTCHA',
     classes: 'bg-purple-500/15 text-purple-300 border-purple-500/30',
     icon: <Clock className="w-3.5 h-3.5" />,
   },
   RUNNING: {
-    label: 'Executando Worker...',
+    label: 'Buscando fatura...',
     classes: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
     icon: <Clock className="w-3.5 h-3.5 animate-spin" />,
   },
   NOT_FOUND_YET: {
-    label: 'Fatura Ainda Não Emitida',
+    label: 'Ainda não emitida',
     classes: 'bg-slate-700/40 text-slate-300 border-slate-600/40',
     icon: <Clock className="w-3.5 h-3.5" />,
   },
   MANUAL_REQUIRED: {
-    label: 'Ação Manual Solicitada',
+    label: 'Envio manual',
     classes: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
     icon: <AlertTriangle className="w-3.5 h-3.5" />,
   },
   PROVIDER_DOWN: {
-    label: 'Portal Indisponível (Backoff)',
+    label: 'Portal indisponível',
     classes: 'bg-orange-500/15 text-orange-300 border-orange-500/30',
     icon: <AlertTriangle className="w-3.5 h-3.5" />,
   },
   PENDING: {
-    label: 'Aguardando Dia de Gatilho',
-    classes: 'bg-slate-800 text-slate-400 border-slate-700',
+    label: 'Aguardando emissão',
+    classes: 'bg-slate-800 text-slate-300 border-slate-700',
     icon: <Clock className="w-3.5 h-3.5" />,
   },
 };
@@ -114,8 +139,21 @@ export const MonthlyOverview: React.FC<MonthlyOverviewProps> = ({
     .reduce((acc, c) => acc + (c.amount_cents ?? 0), 0);
   const openCents = totalCents - paidCents;
 
-  const activeProvidersCount = providers.filter((p) => p.is_active).length;
-  const reconciledCount = cycles.filter((c) => c.status === 'PAID_RECONCILED').length;
+  const trackedProviders = providers.filter(
+    (p) => p.is_active || cycleByProvider.has(p.id)
+  );
+  const paidItems = trackedProviders.filter(
+    (p) => cycleByProvider.get(p.id)?.status === 'PAID_RECONCILED'
+  );
+  const unpaidItems = trackedProviders.filter(
+    (p) => cycleByProvider.get(p.id)?.status !== 'PAID_RECONCILED'
+  );
+  const activeProvidersCount = trackedProviders.length;
+  const reconciledCount = paidItems.length;
+  const progressPct =
+    activeProvidersCount > 0
+      ? Math.round((reconciledCount / activeProvidersCount) * 100)
+      : 0;
 
   return (
     <div className="space-y-6">
@@ -123,51 +161,143 @@ export const MonthlyOverview: React.FC<MonthlyOverviewProps> = ({
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
           <p className="text-xs font-medium uppercase tracking-wider text-slate-400">
-            Total do Ciclo ({referenceMonth})
+            Total do Mês ({referenceMonth})
           </p>
           <p className="mt-2 text-2xl font-bold text-white">
             {formatCentsToBrl(totalCents)}
           </p>
           <p className="mt-1 text-xs text-slate-400">
-            {cycles.length} faturas registradas no mês
+            {cycles.length} conta(s) registradas no mês
           </p>
         </div>
 
-        <div className="rounded-xl border border-emerald-500/20 bg-emerald-950/20 p-5">
+        <div className="rounded-xl border border-emerald-500/25 bg-emerald-950/25 p-5">
           <p className="text-xs font-medium uppercase tracking-wider text-emerald-400">
-            Conciliado & Pago
+            Já Pago
           </p>
           <p className="mt-2 text-2xl font-bold text-emerald-300">
             {formatCentsToBrl(paidCents)}
           </p>
-          <p className="mt-1 text-xs text-emerald-400/80">
-            {reconciledCount} de {activeProvidersCount} contas ativas quitadas
+          <p className="mt-1 text-xs text-emerald-300/80">
+            {reconciledCount} de {activeProvidersCount} contas pagas no mês
           </p>
         </div>
 
-        <div className="rounded-xl border border-amber-500/20 bg-amber-950/20 p-5">
+        <div className="rounded-xl border border-amber-500/25 bg-amber-950/25 p-5">
           <p className="text-xs font-medium uppercase tracking-wider text-amber-400">
-            Aberto para Pagamento
+            Falta Pagar
           </p>
           <p className="mt-2 text-2xl font-bold text-amber-300">
             {formatCentsToBrl(openCents)}
           </p>
-          <p className="mt-1 text-xs text-amber-400/80">
-            Envie o comprovante no Bot Telegram
+          <p className="mt-1 text-xs text-amber-300/80">
+            {unpaidItems.length} conta(s) ainda em aberto
           </p>
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
           <div className="flex items-center justify-between">
             <p className="text-xs font-medium uppercase tracking-wider text-slate-400">
-              Segurança & Cofre
+              Segurança dos Dados
             </p>
             <ShieldCheck className="w-4 h-4 text-emerald-400" />
           </div>
-          <p className="mt-2 text-lg font-bold text-slate-100">AES-256-GCM</p>
+          <p className="mt-2 text-lg font-bold text-slate-100">Cofre Criptografado</p>
           <p className="mt-1 text-xs text-slate-400">
-            Zero Plaintext + Log Redactor Ativo
+            Senhas e CPFs protegidos (AES-256)
           </p>
+        </div>
+      </div>
+
+      {/* Resumo Rápido: O que já foi pago x O que falta pagar */}
+      <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-bold text-white">
+              Resumo de Pagamentos — {referenceMonth}
+            </h2>
+            <p className="text-xs text-slate-400">
+              Veja rapidamente o que já está quitado e o que ainda precisa de atenção neste mês
+            </p>
+          </div>
+          <div className="flex items-center gap-2.5 text-xs">
+            <span className="font-semibold text-emerald-300">
+              {reconciledCount} de {activeProvidersCount} pagas ({progressPct}%)
+            </span>
+          </div>
+        </div>
+
+        <div className="h-2.5 w-full rounded-full bg-slate-950 overflow-hidden border border-slate-800">
+          <div
+            className="h-full bg-emerald-500 transition-all duration-300"
+            style={{ width: `${progressPct}%` }}
+          />
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="rounded-xl border border-emerald-500/20 bg-emerald-950/15 p-3.5 space-y-2">
+            <p className="text-xs font-semibold text-emerald-300 flex items-center gap-1.5">
+              <CheckCircle2 className="w-4 h-4" />
+              Já pagas neste mês ({paidItems.length})
+            </p>
+            {paidItems.length === 0 ? (
+              <p className="text-xs text-slate-400">
+                Nenhuma conta marcada como paga neste mês ainda.
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {paidItems.map((p) => {
+                  const c = cycleByProvider.get(p.id);
+                  return (
+                    <span
+                      key={p.id}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs bg-emerald-500/15 text-emerald-200 border border-emerald-500/30"
+                    >
+                      <span className="font-semibold">{p.name}</span>
+                      <span className="text-emerald-300/90">
+                        • {formatCentsToBrl(c?.amount_cents)}
+                      </span>
+                      {c?.paid_at && (
+                        <span className="text-[11px] text-emerald-300/75">
+                          ({formatDateBr(c.paid_at)})
+                        </span>
+                      )}
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-xl border border-amber-500/20 bg-amber-950/15 p-3.5 space-y-2">
+            <p className="text-xs font-semibold text-amber-300 flex items-center gap-1.5">
+              <Clock className="w-4 h-4" />
+              Faltam pagar / em aberto ({unpaidItems.length})
+            </p>
+            {unpaidItems.length === 0 ? (
+              <p className="text-xs text-emerald-300">
+                🎉 Todas as contas deste mês já estão pagas!
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {unpaidItems.map((p) => {
+                  const c = cycleByProvider.get(p.id);
+                  const st = c?.status ?? 'PENDING';
+                  return (
+                    <span
+                      key={p.id}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs bg-slate-900/90 text-slate-200 border border-slate-700"
+                    >
+                      <span className="font-semibold">{p.name}</span>
+                      <span className="text-amber-300">
+                        • {c?.amount_cents ? formatCentsToBrl(c.amount_cents) : STATUS_BADGE[st].label}
+                      </span>
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
@@ -182,10 +312,10 @@ export const MonthlyOverview: React.FC<MonthlyOverviewProps> = ({
             />
             <div>
               <h2 className="text-base font-semibold text-white">
-                Status de Contas Domésticas ({referenceMonth})
+                Contas da Casa ({referenceMonth})
               </h2>
               <p className="text-xs text-slate-400">
-                Acompanhamento em tempo real da captura via Playwright, Drive e conciliação no Telegram
+                Envie comprovantes ou boletos no Telegram para atualizar automaticamente, ou edite qualquer dado abaixo
               </p>
             </div>
           </div>
@@ -195,12 +325,12 @@ export const MonthlyOverview: React.FC<MonthlyOverviewProps> = ({
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-800 text-xs uppercase text-slate-400 bg-slate-900/90">
-                <th className="py-3.5 px-6">Conta / Provedor</th>
-                <th className="py-3.5 px-4">Modo</th>
-                <th className="py-3.5 px-4">Gatilho / Venc.</th>
-                <th className="py-3.5 px-4">Status Atual</th>
+                <th className="py-3.5 px-6">Conta</th>
+                <th className="py-3.5 px-4">Captura</th>
+                <th className="py-3.5 px-4">Datas</th>
+                <th className="py-3.5 px-4">Situação</th>
                 <th className="py-3.5 px-4">Valor</th>
-                <th className="py-3.5 px-4">Google Drive</th>
+                <th className="py-3.5 px-4">Arquivos</th>
                 <th className="py-3.5 px-6 text-right">Ações</th>
               </tr>
             </thead>
@@ -209,13 +339,14 @@ export const MonthlyOverview: React.FC<MonthlyOverviewProps> = ({
                 const cycle = cycleByProvider.get(provider.id);
                 const status: CycleStatus = cycle?.status ?? 'PENDING';
                 const badge = STATUS_BADGE[status];
+                const isPaid = status === 'PAID_RECONCILED';
 
                 return (
                   <tr
                     key={provider.id}
                     className={`hover:bg-slate-800/40 transition-colors ${
-                      !provider.is_active ? 'opacity-50' : ''
-                    }`}
+                      isPaid ? 'border-l-2 border-l-emerald-500/70' : ''
+                    } ${!provider.is_active ? 'opacity-80' : ''}`}
                   >
                     <td className="py-4 px-6">
                       <div className="font-medium text-white flex items-center gap-2">
@@ -249,38 +380,48 @@ export const MonthlyOverview: React.FC<MonthlyOverviewProps> = ({
                         )}
                       </div>
                       <div className="text-xs text-slate-400 mt-0.5">
-                        Categoria: <span className="text-slate-300">{provider.category}</span>
+                        {CATEGORY_LABEL[provider.category]}
                       </div>
                     </td>
 
                     <td className="py-4 px-4">
-                      <span className="text-xs font-mono px-2.5 py-1 rounded-md bg-slate-800 text-slate-300 border border-slate-700">
-                        {provider.mode}
+                      <span className="text-xs px-2.5 py-1 rounded-md bg-slate-800 text-slate-200 border border-slate-700 whitespace-nowrap">
+                        {MODE_LABEL[provider.mode]}
                       </span>
                     </td>
 
                     <td className="py-4 px-4 text-xs text-slate-300">
-                      <div>Captura: Dia {provider.trigger_day}</div>
+                      <div>Busca: Dia {provider.trigger_day}</div>
                       <div className="text-slate-400">
-                        Venc: {cycle?.due_date ?? `Dia ${provider.due_day_default}`}
+                        Venc:{' '}
+                        {cycle?.due_date
+                          ? formatDateBr(cycle.due_date)
+                          : `Dia ${provider.due_day_default}`}
                       </div>
                     </td>
 
                     <td className="py-4 px-4">
-                      <span
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border ${badge.classes}`}
-                      >
-                        {badge.icon}
-                        {badge.label}
-                      </span>
+                      <div className="space-y-1">
+                        <span
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border whitespace-nowrap ${badge.classes}`}
+                        >
+                          {badge.icon}
+                          {badge.label}
+                        </span>
+                        {isPaid && cycle?.paid_at && (
+                          <div className="text-[11px] text-emerald-300/80 pl-1">
+                            Pago em {formatDateBr(cycle.paid_at)}
+                          </div>
+                        )}
+                      </div>
                     </td>
 
-                    <td className="py-4 px-4 font-semibold text-white">
+                    <td className="py-4 px-4 font-semibold text-white whitespace-nowrap">
                       {formatCentsToBrl(cycle?.amount_cents)}
                     </td>
 
                     <td className="py-4 px-4">
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
                         {cycle?.invoice_drive_url ? (
                           <a
                             href={cycle.invoice_drive_url}
@@ -308,7 +449,7 @@ export const MonthlyOverview: React.FC<MonthlyOverviewProps> = ({
                     </td>
 
                     <td className="py-4 px-6 text-right">
-                      <div className="inline-flex items-center justify-end gap-1.5 flex-wrap">
+                      <div className="inline-flex items-center justify-end gap-1.5 flex-nowrap">
                         {onEditCycle && (
                           <button
                             type="button"
@@ -341,10 +482,10 @@ export const MonthlyOverview: React.FC<MonthlyOverviewProps> = ({
                           type="button"
                           onClick={() => onTriggerProvider(provider)}
                           disabled={triggeringId === provider.id}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors cursor-pointer"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
                         >
                           <Play className="w-3.5 h-3.5" />
-                          {triggeringId === provider.id ? 'Disparando...' : 'Executar Agora'}
+                          {triggeringId === provider.id ? 'Buscando...' : 'Capturar'}
                         </button>
                       </div>
                     </td>

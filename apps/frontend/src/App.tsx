@@ -494,7 +494,7 @@ export const App: React.FC = () => {
                 </span>
               </div>
               <p className="text-xs text-slate-400">
-                Automação Playwright • Google Drive (Contas Mensais) • BI & Previsão Preditiva Telegram
+                Organização automática das contas da casa • Google Drive & Bot no Telegram
               </p>
             </div>
           </div>
@@ -537,7 +537,7 @@ export const App: React.FC = () => {
 
             <div className="hidden sm:flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-300">
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-              <span>RLS + AES-256-GCM</span>
+              <span>Cofre Criptografado</span>
             </div>
           </div>
         </div>
@@ -554,7 +554,7 @@ export const App: React.FC = () => {
             }`}
           >
             <LayoutDashboard className="w-4 h-4" />
-            1. Visão Geral Mensal
+            1. Visão Geral do Mês
           </button>
 
           <button
@@ -567,7 +567,7 @@ export const App: React.FC = () => {
             }`}
           >
             <BarChart3 className="w-4 h-4" />
-            2. BI: Consumo, Tarifas & Previsões
+            2. Análises & Consumo (BI)
           </button>
 
           <button
@@ -580,7 +580,7 @@ export const App: React.FC = () => {
             }`}
           >
             <CalendarRange className="w-4 h-4" />
-            3. Contas por Mês (Individual & Total)
+            3. Detalhes por Conta
           </button>
 
           <button
@@ -593,7 +593,7 @@ export const App: React.FC = () => {
             }`}
           >
             <ScrollText className="w-4 h-4" />
-            4. Auditoria & Logs ({logs.length})
+            4. Histórico & Logs ({logs.length})
           </button>
 
           <button
@@ -606,7 +606,7 @@ export const App: React.FC = () => {
             }`}
           >
             <Wand2 className="w-4 h-4" />
-            5. Wizard de Novo Processo
+            5. Adicionar Conta
           </button>
         </div>
       </header>

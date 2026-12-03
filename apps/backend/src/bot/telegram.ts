@@ -185,9 +185,10 @@ export function buildReconciliationKeyboard(
   options.forEach((opt, idx) => {
     const amountSuffix =
       opt.amountCents !== null ? ` - ${formatCentsToBrl(opt.amountCents)}` : '';
+    const paidSuffix = opt.status === 'PAID_RECONCILED' ? ' [Já pago]' : '';
     keyboard
       .text(
-        `${actionLabel}: ${opt.providerName} (${opt.referenceMonth}${amountSuffix})`,
+        `${actionLabel}: ${opt.providerName} (${opt.referenceMonth}${amountSuffix})${paidSuffix}`,
         `rc:${cacheId}:${idx}`
       )
       .row();
@@ -286,6 +287,111 @@ export interface UnpaidAnalyzedCycleItem {
   isPredictedFromHistory?: boolean;
   predictionExplanation?: string | null;
   invoiceDriveUrl?: string | null;
+}
+
+export function formatFriendlyCycleStatus(status: string): string {
+  switch (status) {
+    case 'PAID_RECONCILED':
+      return 'Pago';
+    case 'PDF_CAPTURED':
+      return 'Fatura pronta (em aberto)';
+    case 'MANUAL_REQUIRED':
+      return 'Envio manual pendente';
+    case 'PENDING':
+      return 'Aguardando emissão';
+    case 'RUNNING':
+      return 'Buscando fatura...';
+    case 'WAITING_CAPTCHA':
+      return 'Aguardando código CAPTCHA';
+    case 'NOT_FOUND_YET':
+      return 'Ainda não emitida';
+    case 'PROVIDER_DOWN':
+      return 'Portal indisponível';
+    default:
+      return status;
+  }
+}
+
+const PT_BR_MONTH_LABELS: Record<string, string> = {
+  '01': 'Janeiro',
+  '02': 'Fevereiro',
+  '03': 'Março',
+  '04': 'Abril',
+  '05': 'Maio',
+  '06': 'Junho',
+  '07': 'Julho',
+  '08': 'Agosto',
+  '09': 'Setembro',
+  '10': 'Outubro',
+  '11': 'Novembro',
+  '12': 'Dezembro',
+};
+
+const PT_BR_MONTH_ALIASES: Record<string, number> = {
+  jan: 1,
+  janeiro: 1,
+  fev: 2,
+  fevereiro: 2,
+  mar: 3,
+  marco: 3,
+  abr: 4,
+  abril: 4,
+  mai: 5,
+  maio: 5,
+  jun: 6,
+  junho: 6,
+  jul: 7,
+  julho: 7,
+  ago: 8,
+  agosto: 8,
+  set: 9,
+  setembro: 9,
+  out: 10,
+  outubro: 10,
+  nov: 11,
+  novembro: 11,
+  dez: 12,
+  dezembro: 12,
+};
+
+export function formatFriendlyMonthLabel(referenceMonth: string): string {
+  const [year, month] = referenceMonth.split('-');
+  const monthName = PT_BR_MONTH_LABELS[month];
+  return monthName && year ? `${monthName}/${year}` : referenceMonth;
+}
+
+export function resolveStatusReferenceMonth(
+  rawArg: string | undefined,
+  now: Date = new Date()
+): string {
+  const cleaned = (rawArg ?? '').trim();
+  if (!cleaned) return formatReferenceMonth(now);
+
+  if (/^\d{4}-(0[1-9]|1[0-2])$/.test(cleaned)) {
+    return cleaned;
+  }
+
+  const currentYear = now.getUTCFullYear();
+  const currentMonth = now.getUTCMonth() + 1;
+
+  let targetMonth: number | null = null;
+  if (/^(0?[1-9]|1[0-2])$/.test(cleaned)) {
+    targetMonth = Number.parseInt(cleaned, 10);
+  } else {
+    const normalized = cleaned
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+    targetMonth = PT_BR_MONTH_ALIASES[normalized] ?? null;
+  }
+
+  if (!targetMonth) {
+    return formatReferenceMonth(now);
+  }
+
+  const targetYear =
+    currentMonth <= 2 && targetMonth >= 11 ? currentYear - 1 : currentYear;
+  return `${targetYear}-${String(targetMonth).padStart(2, '0')}`;
 }
 
 /**
@@ -418,16 +524,22 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
           logger.warn({ err }, 'Falha ao enviar mensagem de boas-vindas e capacidades');
         });
 
-      // 2nd Message: Due dates of already analyzed and unpaid bills (with historical prediction for MANUAL_REQUIRED)
+      // 2nd Message: Due dates of already analyzed and unpaid bills + quick summary of already paid bills
       try {
         const [currentMonth, prevMonth] = getCurrentAndPreviousReferenceMonths();
-        const [unpaidRes, historyRes] = await Promise.all([
+        const [unpaidRes, paidRes, historyRes] = await Promise.all([
           deps.supabase
             .from('bill_cycles')
             .select('*, bill_providers(name, due_day_default)')
             .in('reference_month', [currentMonth, prevMonth])
             .in('status', ['PDF_CAPTURED', 'MANUAL_REQUIRED', 'WAITING_CAPTCHA'])
             .order('due_date', { ascending: true }),
+          deps.supabase
+            .from('bill_cycles')
+            .select('reference_month, amount_cents, bill_providers(name)')
+            .in('reference_month', [currentMonth, prevMonth])
+            .eq('status', 'PAID_RECONCILED')
+            .order('paid_at', { ascending: false }),
           deps.supabase
             .from('bill_cycles')
             .select('provider_id, reference_month, due_date, paid_at, amount_cents')
@@ -490,7 +602,21 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
           }
         );
 
-        await ctx.reply(buildUnpaidAnalyzedBillsMessage(unpaidItems), {
+        let unpaidMessage = buildUnpaidAnalyzedBillsMessage(unpaidItems);
+        const paidRows = paidRes.data ?? [];
+        if (paidRows.length > 0) {
+          const paidSummary = paidRows
+            .map((r) => {
+              const pName =
+                (r as unknown as { bill_providers?: { name: string } }).bill_providers
+                  ?.name ?? 'Conta';
+              return `${pName} (${r.reference_month}: ${formatCentsToBrl(r.amount_cents)})`;
+            })
+            .join(', ');
+          unpaidMessage += `\n\n✅ *Já pagas nos ciclos atuais:* ${paidSummary}\n_Use \`/status novembro\` ou \`/status\` para ver todos os detalhes._`;
+        }
+
+        await ctx.reply(unpaidMessage, {
           parse_mode: 'Markdown',
         });
       } catch (err) {
@@ -508,37 +634,101 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
   // 2. Commands: /status, /pendentes, /rodar <conta>
   // --------------------------------------------------------------------------
   bot.command('status', async (ctx) => {
-    const refMonth = formatReferenceMonth();
+    const rawArg = (ctx.match ?? '').trim();
+    const [currentMonth, prevMonth] = getCurrentAndPreviousReferenceMonths();
+    let refMonth = resolveStatusReferenceMonth(rawArg);
+
     const { data: providers } = await deps.supabase
       .from('bill_providers')
       .select('id, name, category, is_active')
-      .eq('is_active', true)
+      .order('is_active', { ascending: false })
       .order('name');
 
-    const { data: cycles } = await deps.supabase
+    let { data: cycles } = await deps.supabase
       .from('bill_cycles')
       .select('*')
       .eq('reference_month', refMonth);
 
-    const cycleByProvider = new Map(cycles?.map((c) => [c.provider_id, c]) ?? []);
+    if (
+      !rawArg &&
+      !(cycles ?? []).some(
+        (c) => c.status === 'PAID_RECONCILED' || c.status === 'PDF_CAPTURED'
+      )
+    ) {
+      const { data: prevCycles } = await deps.supabase
+        .from('bill_cycles')
+        .select('*')
+        .eq('reference_month', prevMonth);
+      if (prevCycles && prevCycles.length > 0) {
+        refMonth = prevMonth;
+        cycles = prevCycles;
+      }
+    }
 
-    const lines: string[] = [`📊 *Status de Contas — ${refMonth}*`, ''];
-    for (const p of providers ?? []) {
+    const cycleByProvider = new Map(cycles?.map((c) => [c.provider_id, c]) ?? []);
+    const visibleProviders = (providers ?? []).filter(
+      (p) => p.is_active || cycleByProvider.has(p.id)
+    );
+
+    const paidLines: string[] = [];
+    const openLines: string[] = [];
+    let totalCents = 0;
+    let paidCents = 0;
+
+    for (const p of visibleProviders) {
       const cycle = cycleByProvider.get(p.id);
       const status = cycle?.status ?? 'PENDING';
-      const val = formatCentsToBrl(cycle?.amount_cents);
-      const emoji =
-        status === 'PAID_RECONCILED'
-          ? '✅'
-          : status === 'PDF_CAPTURED'
+      const amount = cycle?.amount_cents ?? 0;
+      totalCents += amount;
+
+      const safeName = escapeTelegramHtml(p.name);
+      const valLabel = escapeTelegramHtml(formatCentsToBrl(cycle?.amount_cents));
+
+      if (status === 'PAID_RECONCILED') {
+        paidCents += amount;
+        const paidDateStr = cycle?.paid_at
+          ? ` em ${escapeTelegramHtml(cycle.paid_at.slice(0, 10).split('-').reverse().join('/'))}`
+          : '';
+        const receiptLink = cycle?.receipt_drive_url
+          ? ` • <a href="${escapeTelegramHtml(cycle.receipt_drive_url)}">Comprovante</a>`
+          : '';
+        paidLines.push(
+          `✅ <b>${safeName}</b> — <b>${valLabel}</b> (Pago${paidDateStr})${receiptLink}`
+        );
+      } else {
+        const emoji =
+          status === 'PDF_CAPTURED'
             ? '📄'
             : status === 'MANUAL_REQUIRED' || status === 'PROVIDER_DOWN'
               ? '⚠️'
               : '⏳';
-      lines.push(`${emoji} *${p.name}* (${p.category}): \`${status}\` — ${val}`);
+        const friendlyStatus = escapeTelegramHtml(formatFriendlyCycleStatus(status));
+        const invoiceLink = cycle?.invoice_drive_url
+          ? ` • <a href="${escapeTelegramHtml(cycle.invoice_drive_url)}">Ver Fatura</a>`
+          : '';
+        openLines.push(
+          `${emoji} <b>${safeName}</b> — ${friendlyStatus} (${valLabel})${invoiceLink}`
+        );
+      }
     }
 
-    await ctx.reply(lines.join('\n'), { parse_mode: 'Markdown' });
+    const openCents = Math.max(0, totalCents - paidCents);
+    const friendlyMonth = escapeTelegramHtml(formatFriendlyMonthLabel(refMonth));
+
+    const messageLines: string[] = [
+      `📊 <b>Resumo das Contas — ${friendlyMonth}</b>`,
+      '',
+      `✅ <b>Contas Já Pagas (${paidLines.length} de ${visibleProviders.length})</b>`,
+      ...(paidLines.length > 0 ? paidLines : ['• Nenhuma conta quitada ainda neste mês.']),
+      '',
+      `⏳ <b>Contas em Aberto / Pendentes (${openLines.length})</b>`,
+      ...(openLines.length > 0 ? openLines : ['🎉 Todas as contas deste mês estão pagas!']),
+      '',
+      `💰 <b>Total:</b> ${escapeTelegramHtml(formatCentsToBrl(totalCents))} | ✅ <b>Pago:</b> ${escapeTelegramHtml(formatCentsToBrl(paidCents))} | ⏳ <b>Falta pagar:</b> ${escapeTelegramHtml(formatCentsToBrl(openCents))}`,
+      `<i>Dica: consulte outro mês com /status novembro ou /status ${escapeTelegramHtml(currentMonth)}.</i>`,
+    ];
+
+    await replySafeHtml(ctx, messageLines.join('\n'));
   });
 
   bot.command('pendentes', async (ctx) => {
@@ -610,7 +800,7 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
       );
 
       lines.push(
-        `• *${name}* [${c.reference_month}]: \`${c.status}\` — ${amount}${dueLabel}`
+        `• *${name}* [${formatFriendlyMonthLabel(c.reference_month)}]: ${formatFriendlyCycleStatus(c.status)} — ${amount}${dueLabel}`
       );
     }
 
@@ -861,6 +1051,12 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
         .eq('id', cycleRow.id);
     }
 
+    // Best-effort activation if the user reconciled a document for an inactive provider (e.g., Água - Sabesp)
+    await deps.supabase
+      .from('bill_providers')
+      .update({ is_active: true })
+      .eq('id', option.providerId);
+
     return { cycleRow, uploaded };
   };
 
@@ -966,8 +1162,8 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
           ]),
         deps.supabase
           .from('bill_providers')
-          .select('id, name, category, due_day_default')
-          .eq('is_active', true)
+          .select('id, name, category, due_day_default, is_active')
+          .order('is_active', { ascending: false })
           .order('name'),
         deps.supabase
           .from('bill_cycles')
@@ -1011,11 +1207,13 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
           };
         });
 
+      const captionHint = ctx.message.caption?.trim() ?? '';
       const hintText =
         [
           extracted.beneficiaryHint,
           extracted.beneficiaryDocument,
           extracted.payerName,
+          captionHint,
           extracted.rawSummary,
         ]
           .filter(Boolean)
@@ -1067,13 +1265,13 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
 
         const title =
           docKind === 'FATURA'
-            ? '📄 <b>Fatura Arquivada Automaticamente!</b>'
-            : '✅ <b>Comprovante Conciliado Automaticamente!</b>';
+            ? '📄 <b>Fatura arquivada automaticamente!</b>'
+            : '✅ <b>Comprovante salvo e conta marcada como PAGA!</b>';
         const effectiveDate = extracted.paidDate ?? extracted.dueDate;
 
         const lines = [
           title,
-          `• <b>Conta:</b> ${escapeTelegramHtml(chosen.providerName)} (${escapeTelegramHtml(cycleRow.reference_month)})`,
+          `• <b>Conta:</b> ${escapeTelegramHtml(chosen.providerName)} (${escapeTelegramHtml(formatFriendlyMonthLabel(cycleRow.reference_month))})`,
           `• <b>Valor:</b> ${escapeTelegramHtml(formatCentsToBrl(extracted.amountCents ?? cycleRow.amount_cents))}`,
           ...(effectiveDate
             ? [
@@ -1082,12 +1280,12 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
             : []),
           ...(confidence.matchedSignals.length > 0
             ? [
-                `• <b>Indicadores:</b> ${escapeTelegramHtml(confidence.matchedSignals.join(', '))}`,
+                `• <b>Reconhecido por:</b> ${escapeTelegramHtml(confidence.matchedSignals.join(', '))}`,
               ]
             : []),
           formatStorageSummaryLineHtml(uploaded),
           '',
-          `<i>Caso algum dado precise de ajuste, edite ou exclua pelo Dashboard.</i>`,
+          `<i>Dica: use /status para conferir tudo que já está pago ou ajuste no Dashboard.</i>`,
         ];
 
         await replySafeHtml(ctx, lines.join('\n'));
@@ -1099,7 +1297,7 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
       if (topOptions.length === 0) {
         await replySafeHtml(
           ctx,
-          `⚠️ Valor extraído: <b>${escapeTelegramHtml(formatCentsToBrl(extracted.amountCents))}</b>, mas não há nenhuma conta ativa cadastrada para conciliar.`
+          `⚠️ Li o valor <b>${escapeTelegramHtml(formatCentsToBrl(extracted.amountCents))}</b>, mas não há nenhuma conta cadastrada para vincular.`
         );
         return;
       }
@@ -1135,16 +1333,16 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
           : '📄 Boleto / Fatura';
 
       const messageLines = [
-        `🔎 <b>Confirmação de Conciliação Necessária</b>`,
+        `🤔 <b>Preciso da sua confirmação</b>`,
         ...(confidence.confirmationReason
-          ? [`• <b>Motivo:</b> ${escapeTelegramHtml(confidence.confirmationReason)}`]
+          ? [`• <b>Por quê:</b> ${escapeTelegramHtml(confidence.confirmationReason)}`]
           : []),
-        `• <b>Tipo Detectado:</b> ${kindLabel}`,
-        `• <b>Valor Identificado:</b> ${escapeTelegramHtml(formatCentsToBrl(extracted.amountCents))}`,
+        `• <b>Documento:</b> ${kindLabel}`,
+        `• <b>Valor lido:</b> ${escapeTelegramHtml(formatCentsToBrl(extracted.amountCents))}`,
       ];
       if (extracted.beneficiaryHint) {
         messageLines.push(
-          `• <b>Beneficiário/Recebedor:</b> ${escapeTelegramHtml(extracted.beneficiaryHint)}`
+          `• <b>Recebedor:</b> ${escapeTelegramHtml(extracted.beneficiaryHint)}`
         );
       }
       if (extracted.paidDate || extracted.dueDate) {
@@ -1154,7 +1352,7 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
           .join('/');
         messageLines.push(`• <b>Data:</b> ${escapeTelegramHtml(displayDate)}`);
       }
-      messageLines.push(`Selecione abaixo a qual conta este documento pertence:`);
+      messageLines.push(`Escolha abaixo a conta correta:`);
 
       await replySafeHtml(ctx, messageLines.join('\n'), {
         reply_markup: keyboard,
