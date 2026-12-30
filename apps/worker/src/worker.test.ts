@@ -143,4 +143,74 @@ describe('Resilience & Exponential Backoff (15s, 45s, 120s)', () => {
     expect(fn).toHaveBeenCalledTimes(3);
     expect(recordedSleeps).toEqual([15_000, 45_000]);
   });
+
+  it('emits onStepProgress started/completed events and strips optional BI columns on schema cache errors', async () => {
+    const events: Array<{ stepIndex: number; totalSteps: number; status: string }> = [];
+    const fakePage = {
+      goto: vi.fn().mockResolvedValue(undefined),
+    } as unknown as Page;
+
+    await executeDeclarativeWorkflow(
+      [{ action: 'goto', url: 'https://www.edponline.com.br', description: 'Abrir EDP' }],
+      {
+        page: fakePage,
+        cycleId: 'c-prog',
+        providerName: 'Luz - EDP',
+        portalUrl: 'https://www.edponline.com.br',
+        decryptedSecrets: {},
+        onStepProgress: (evt) => {
+          events.push({
+            stepIndex: evt.stepIndex,
+            totalSteps: evt.totalSteps,
+            status: evt.status,
+          });
+        },
+      }
+    );
+
+    expect(events).toEqual([
+      { stepIndex: 1, totalSteps: 1, status: 'started' },
+      { stepIndex: 1, totalSteps: 1, status: 'completed' },
+    ]);
+
+    const { updateCycleSafe } = await import('./reconcile.js');
+    const calls: Array<Record<string, unknown>> = [];
+    const fakeSupabase = {
+      from: () => ({
+        update: (payload: Record<string, unknown>) => {
+          calls.push(payload);
+          return {
+            eq: () => ({
+              select: () => ({
+                single: async () =>
+                  'predicted_due_date' in payload
+                    ? {
+                        data: null,
+                        error: {
+                          code: 'PGRST204',
+                          message: 'schema cache missing predicted_due_date',
+                        },
+                      }
+                    : {
+                        data: { id: 'cycle-1', ...payload },
+                        error: null,
+                      },
+              }),
+            }),
+          };
+        },
+      }),
+    };
+
+    await updateCycleSafe(fakeSupabase as never, 'cycle-1', {
+      status: 'MANUAL_REQUIRED',
+      predicted_due_date: '2026-12-30',
+      due_date: '2026-12-30',
+    });
+
+    expect(calls.length).toBe(2);
+    expect('predicted_due_date' in calls[0]).toBe(true);
+    expect('predicted_due_date' in calls[1]).toBe(false);
+    expect(calls[1].status).toBe('MANUAL_REQUIRED');
+  });
 });

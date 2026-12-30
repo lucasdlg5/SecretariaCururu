@@ -1,4 +1,5 @@
 import type { BillCategory, BillCycleRow } from '@secretaria/shared';
+import { extractReferenceMonthFromHint } from './receipt-parser.js';
 
 export const EXACT_MATCH_TOLERANCE_CENTS = 5; // R$ 0,05 tolerance
 
@@ -251,6 +252,116 @@ function getPreviousReferenceMonth(referenceMonth: string): string {
   return `${year}-${String(month - 1).padStart(2, '0')}`;
 }
 
+function extractMonthPrefix(isoDate: string | null | undefined): string | null {
+  if (!isoDate || !/^\d{4}-(0[1-9]|1[0-2])/.test(isoDate)) return null;
+  return isoDate.slice(0, 7);
+}
+
+/**
+ * Resolves the canonical competence/reference month (`YYYY-MM`) for an invoice or payment receipt.
+ * Priority:
+ * 1. Explicit month in caption or filename hint (`extractReferenceMonthFromHint`).
+ * 2. Explicit `extractedReferenceMonth` (`YYYY-MM`).
+ * 3. `COMPROVANTE` with `paidDate` on day 1..12 (ANY category) -> previous month (`M - 1`).
+ * 4. `FATURA` of utility categories (`LUZ`, `GAS`, `AGUA`) with `dueDate` on day 1..12 -> previous month (`M - 1`).
+ * 5. Otherwise `dueDate` month (for `FATURA`), `paidDate` month (for `COMPROVANTE`), or `fallbackMonth`.
+ */
+export function resolveCompetenceMonth(params: {
+  captionOrFilename?: string | null;
+  extractedReferenceMonth?: string | null;
+  documentKind: 'COMPROVANTE' | 'FATURA' | 'UNKNOWN';
+  paidDate?: string | null;
+  dueDate?: string | null;
+  category?: BillCategory | null;
+  fallbackMonth: string;
+  now?: Date;
+}): { referenceMonth: string; isExplicit: boolean; reason: string } {
+  const {
+    captionOrFilename,
+    extractedReferenceMonth,
+    documentKind,
+    paidDate,
+    dueDate,
+    category,
+    fallbackMonth,
+    now,
+  } = params;
+
+  const hintMonth = extractReferenceMonthFromHint(captionOrFilename, now);
+  if (hintMonth) {
+    return {
+      referenceMonth: hintMonth,
+      isExplicit: true,
+      reason: 'explicit_caption_or_filename',
+    };
+  }
+
+  const trimmedExtracted = extractedReferenceMonth?.trim() ?? '';
+  if (/^\d{4}-(0[1-9]|1[0-2])$/.test(trimmedExtracted)) {
+    return {
+      referenceMonth: trimmedExtracted,
+      isExplicit: true,
+      reason: 'explicit_extracted_reference_month',
+    };
+  }
+
+  const paidDay = extractDayOfMonth(paidDate);
+  const paidMonth = extractMonthPrefix(paidDate);
+  if (
+    documentKind === 'COMPROVANTE' &&
+    paidDay !== null &&
+    paidDay >= 1 &&
+    paidDay <= 12 &&
+    paidMonth
+  ) {
+    return {
+      referenceMonth: getPreviousReferenceMonth(paidMonth),
+      isExplicit: false,
+      reason: 'early_month_payment_shifted_to_previous_month',
+    };
+  }
+
+  const dueDay = extractDayOfMonth(dueDate);
+  const dueMonth = extractMonthPrefix(dueDate);
+  if (
+    documentKind === 'FATURA' &&
+    category &&
+    UTILITY_EARLY_PAYMENT_CATEGORIES.has(category) &&
+    dueDay !== null &&
+    dueDay >= 1 &&
+    dueDay <= 12 &&
+    dueMonth
+  ) {
+    return {
+      referenceMonth: getPreviousReferenceMonth(dueMonth),
+      isExplicit: false,
+      reason: 'early_month_utility_due_date_shifted_to_previous_month',
+    };
+  }
+
+  if (documentKind === 'FATURA' && dueMonth) {
+    return {
+      referenceMonth: dueMonth,
+      isExplicit: false,
+      reason: 'invoice_due_date_month',
+    };
+  }
+
+  if (documentKind === 'COMPROVANTE' && paidMonth) {
+    return {
+      referenceMonth: paidMonth,
+      isExplicit: false,
+      reason: 'receipt_paid_date_month',
+    };
+  }
+
+  return {
+    referenceMonth: fallbackMonth,
+    isExplicit: false,
+    reason: 'fallback_month',
+  };
+}
+
 export function buildAttachmentReconciliationOptions(params: {
   openCycles: OpenCycleCandidate[];
   activeProviders: Array<{
@@ -316,10 +427,7 @@ export function buildAttachmentReconciliationOptions(params: {
 
   const baseTargetMonth = extractedMonth ?? fallbackMonth;
   const paidDay = extractDayOfMonth(extractedPaidDate);
-  const paidMonth =
-    extractedPaidDate && /^\d{4}-\d{2}/.test(extractedPaidDate)
-      ? extractedPaidDate.slice(0, 7)
-      : null;
+  const paidMonth = extractMonthPrefix(extractedPaidDate);
 
   for (const provider of activeProviders) {
     // Se já há um ciclo em aberto para o provedor e o documento não trouxe mês de referência explícito,
@@ -331,10 +439,9 @@ export function buildAttachmentReconciliationOptions(params: {
     let providerTargetMonth = baseTargetMonth;
     if (
       !hasExplicitReferenceMonth &&
-      UTILITY_EARLY_PAYMENT_CATEGORIES.has(provider.category) &&
       paidDay !== null &&
       paidDay >= 1 &&
-      paidDay <= 10 &&
+      paidDay <= 12 &&
       paidMonth &&
       baseTargetMonth === paidMonth
     ) {

@@ -19,16 +19,19 @@ import {
   ShieldCheck,
   Pencil,
   Trash2,
+  Users,
 } from 'lucide-react';
 import {
   type BillCategory,
   type BillCycleRow,
   type BillProviderRow,
   type CycleStatus,
+  type LiveCaptureRun,
   type ProviderMode,
   formatCentsToBrl,
 } from '@secretaria/shared';
 import { DEMO_ALL_CYCLES, DEMO_MONTHLY_HISTORY } from '../lib/supabase.js';
+import { LiveCapturePanel } from './LiveCapturePanel.js';
 import { MonthlyIndividualBreakdownSection } from './MonthlyIndividualBreakdownSection.js';
 
 interface MonthlyOverviewProps {
@@ -47,6 +50,9 @@ interface MonthlyOverviewProps {
   onEditProvider?: (provider: BillProviderRow) => void;
   onDeleteProvider?: (provider: BillProviderRow) => void;
   triggeringId: string | null;
+  liveRuns?: LiveCaptureRun[];
+  expandedLiveIds?: Record<string, boolean>;
+  onToggleLiveExpand?: (providerId: string, open?: boolean) => void;
 }
 
 const MODE_LABEL: Record<ProviderMode, string> = {
@@ -130,14 +136,22 @@ export const MonthlyOverview: React.FC<MonthlyOverviewProps> = ({
   onEditProvider,
   onDeleteProvider,
   triggeringId,
+  liveRuns = [],
+  expandedLiveIds,
+  onToggleLiveExpand,
 }) => {
   const cycleByProvider = new Map(cycles.map((c) => [c.provider_id, c]));
+  const liveRunByProvider = new Map(liveRuns.map((r) => [r.providerId, r]));
 
   const totalCents = cycles.reduce((acc, c) => acc + (c.amount_cents ?? 0), 0);
   const paidCents = cycles
     .filter((c) => c.status === 'PAID_RECONCILED')
     .reduce((acc, c) => acc + (c.amount_cents ?? 0), 0);
   const openCents = totalCents - paidCents;
+  const reznoShareCents = Math.floor(totalCents / 2);
+  const asminnShareCents = totalCents - reznoShareCents;
+  const reznoOpenCents = Math.floor(openCents / 2);
+  const asminnOpenCents = openCents - reznoOpenCents;
 
   const trackedProviders = providers.filter(
     (p) => p.is_active || cycleByProvider.has(p.id)
@@ -206,6 +220,64 @@ export const MonthlyOverview: React.FC<MonthlyOverviewProps> = ({
           <p className="mt-1 text-xs text-slate-400">
             Senhas e CPFs protegidos (AES-256)
           </p>
+        </div>
+      </div>
+
+      {/* Racha 50/50 (Rezno & Asminn) */}
+      <div className="rounded-xl border border-sky-500/25 bg-slate-900/75 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <div className="flex items-center gap-2.5">
+            <div className="p-2 rounded-lg bg-sky-500/15 border border-sky-500/30 text-sky-300">
+              <Users className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-bold text-white">
+                Racha 50/50 (Rezno & Asminn) — {referenceMonth}
+              </h2>
+              <p className="text-xs text-slate-400">
+                Total do mês ({formatCentsToBrl(totalCents)}) dividido igualmente entre os dois moradores
+              </p>
+            </div>
+          </div>
+          <span className="text-[11px] font-mono px-2.5 py-1 rounded-full bg-slate-950 border border-slate-800 text-slate-300">
+            Em aberto total: {formatCentsToBrl(openCents)}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 flex items-center justify-between gap-3">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-wider text-sky-300">
+                Rezno (50%)
+              </p>
+              <p className="mt-1 text-2xl font-bold text-white">
+                {formatCentsToBrl(reznoShareCents)}
+              </p>
+            </div>
+            <div className="text-right">
+              <p className="text-[11px] text-slate-400">Falta pagar (metade)</p>
+              <p className="text-sm font-semibold text-amber-300">
+                {formatCentsToBrl(reznoOpenCents)}
+              </p>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 flex items-center justify-between gap-3">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-wider text-emerald-300">
+                Asminn (50%)
+              </p>
+              <p className="mt-1 text-2xl font-bold text-white">
+                {formatCentsToBrl(asminnShareCents)}
+              </p>
+            </div>
+            <div className="text-right">
+              <p className="text-[11px] text-slate-400">Falta pagar (metade)</p>
+              <p className="text-sm font-semibold text-amber-300">
+                {formatCentsToBrl(asminnOpenCents)}
+              </p>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -340,158 +412,217 @@ export const MonthlyOverview: React.FC<MonthlyOverviewProps> = ({
                 const status: CycleStatus = cycle?.status ?? 'PENDING';
                 const badge = STATUS_BADGE[status];
                 const isPaid = status === 'PAID_RECONCILED';
+                const run = liveRunByProvider.get(provider.id);
+                const isRunActive = run?.state === 'queued' || run?.state === 'running';
+                const isExpanded = Boolean(expandedLiveIds?.[provider.id]);
 
                 return (
-                  <tr
-                    key={provider.id}
-                    className={`hover:bg-slate-800/40 transition-colors ${
-                      isPaid ? 'border-l-2 border-l-emerald-500/70' : ''
-                    } ${!provider.is_active ? 'opacity-80' : ''}`}
-                  >
-                    <td className="py-4 px-6">
-                      <div className="font-medium text-white flex items-center gap-2">
-                        <span>{provider.name}</span>
-                        {!provider.is_active && (
-                          <span className="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">
-                            Inativo
-                          </span>
-                        )}
-                        {onEditProvider && (
-                          <button
-                            type="button"
-                            onClick={() => onEditProvider(provider)}
-                            title={`Editar provedor ${provider.name}`}
-                            aria-label={`Editar provedor ${provider.name}`}
-                            className="p-1 rounded text-slate-400 hover:text-sky-300 hover:bg-slate-800 transition-colors cursor-pointer"
-                          >
-                            <Pencil className="w-3 h-3" />
-                          </button>
-                        )}
-                        {onDeleteProvider && (
-                          <button
-                            type="button"
-                            onClick={() => onDeleteProvider(provider)}
-                            title={`Excluir provedor ${provider.name}`}
-                            aria-label={`Excluir provedor ${provider.name}`}
-                            className="p-1 rounded text-slate-400 hover:text-rose-300 hover:bg-slate-800 transition-colors cursor-pointer"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
-                        )}
-                      </div>
-                      <div className="text-xs text-slate-400 mt-0.5">
-                        {CATEGORY_LABEL[provider.category]}
-                      </div>
-                    </td>
+                  <React.Fragment key={provider.id}>
+                    <tr
+                      className={`hover:bg-slate-800/40 transition-colors ${
+                        isPaid ? 'border-l-2 border-l-emerald-500/70' : ''
+                      } ${!provider.is_active ? 'opacity-80' : ''}`}
+                    >
+                      <td className="py-4 px-6">
+                        <div className="font-medium text-white flex items-center gap-2">
+                          <span>{provider.name}</span>
+                          {!provider.is_active && (
+                            <span className="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">
+                              Inativo
+                            </span>
+                          )}
+                          {onEditProvider && (
+                            <button
+                              type="button"
+                              onClick={() => onEditProvider(provider)}
+                              title={`Editar provedor ${provider.name}`}
+                              aria-label={`Editar provedor ${provider.name}`}
+                              className="p-1 rounded text-slate-400 hover:text-sky-300 hover:bg-slate-800 transition-colors cursor-pointer"
+                            >
+                              <Pencil className="w-3 h-3" />
+                            </button>
+                          )}
+                          {onDeleteProvider && (
+                            <button
+                              type="button"
+                              onClick={() => onDeleteProvider(provider)}
+                              title={`Excluir provedor ${provider.name}`}
+                              aria-label={`Excluir provedor ${provider.name}`}
+                              className="p-1 rounded text-slate-400 hover:text-rose-300 hover:bg-slate-800 transition-colors cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                        <div className="text-xs text-slate-400 mt-0.5">
+                          {CATEGORY_LABEL[provider.category]}
+                        </div>
+                      </td>
 
-                    <td className="py-4 px-4">
-                      <span className="text-xs px-2.5 py-1 rounded-md bg-slate-800 text-slate-200 border border-slate-700 whitespace-nowrap">
-                        {MODE_LABEL[provider.mode]}
-                      </span>
-                    </td>
-
-                    <td className="py-4 px-4 text-xs text-slate-300">
-                      <div>Busca: Dia {provider.trigger_day}</div>
-                      <div className="text-slate-400">
-                        Venc:{' '}
-                        {cycle?.due_date
-                          ? formatDateBr(cycle.due_date)
-                          : `Dia ${provider.due_day_default}`}
-                      </div>
-                    </td>
-
-                    <td className="py-4 px-4">
-                      <div className="space-y-1">
-                        <span
-                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border whitespace-nowrap ${badge.classes}`}
-                        >
-                          {badge.icon}
-                          {badge.label}
+                      <td className="py-4 px-4">
+                        <span className="text-xs px-2.5 py-1 rounded-md bg-slate-800 text-slate-200 border border-slate-700 whitespace-nowrap">
+                          {MODE_LABEL[provider.mode]}
                         </span>
-                        {isPaid && cycle?.paid_at && (
-                          <div className="text-[11px] text-emerald-300/80 pl-1">
-                            Pago em {formatDateBr(cycle.paid_at)}
-                          </div>
-                        )}
-                      </div>
-                    </td>
+                      </td>
 
-                    <td className="py-4 px-4 font-semibold text-white whitespace-nowrap">
-                      {formatCentsToBrl(cycle?.amount_cents)}
-                    </td>
+                      <td className="py-4 px-4 text-xs text-slate-300">
+                        <div>Busca: Dia {provider.trigger_day}</div>
+                        <div className="text-slate-400">
+                          Venc:{' '}
+                          {cycle?.due_date
+                            ? formatDateBr(cycle.due_date)
+                            : `Dia ${provider.due_day_default}`}
+                        </div>
+                      </td>
 
-                    <td className="py-4 px-4">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        {cycle?.invoice_drive_url ? (
-                          <a
-                            href={cycle.invoice_drive_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded bg-sky-500/10 text-sky-300 border border-sky-500/20 hover:bg-sky-500/20"
+                      <td className="py-4 px-4">
+                        <div className="space-y-1">
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border whitespace-nowrap ${badge.classes}`}
                           >
-                            Fatura <ExternalLink className="w-3 h-3" />
-                          </a>
-                        ) : (
-                          <span className="text-xs text-slate-500">Sem fatura</span>
-                        )}
+                            {badge.icon}
+                            {badge.label}
+                          </span>
+                          {isPaid && cycle?.paid_at && (
+                            <div className="text-[11px] text-emerald-300/80 pl-1">
+                              Pago em {formatDateBr(cycle.paid_at)}
+                            </div>
+                          )}
+                        </div>
+                      </td>
 
-                        {cycle?.receipt_drive_url && (
-                          <a
-                            href={cycle.receipt_drive_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 hover:bg-emerald-500/20"
-                          >
-                            Comprovante <ExternalLink className="w-3 h-3" />
-                          </a>
-                        )}
-                      </div>
-                    </td>
+                      <td className="py-4 px-4 font-semibold text-white whitespace-nowrap">
+                        {formatCentsToBrl(cycle?.amount_cents)}
+                      </td>
 
-                    <td className="py-4 px-6 text-right">
-                      <div className="inline-flex items-center justify-end gap-1.5 flex-nowrap">
-                        {onEditCycle && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onEditCycle(provider, cycle ?? null, referenceMonth)
-                            }
-                            title="Editar conta / comprovante deste mês"
-                            aria-label={`Editar conta ${provider.name} (${referenceMonth})`}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 transition-colors cursor-pointer"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                            Editar
-                          </button>
-                        )}
+                      <td className="py-4 px-4">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          {cycle?.invoice_drive_url ? (
+                            <a
+                              href={cycle.invoice_drive_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded bg-sky-500/10 text-sky-300 border border-sky-500/20 hover:bg-sky-500/20"
+                            >
+                              Fatura <ExternalLink className="w-3 h-3" />
+                            </a>
+                          ) : (
+                            <span className="text-xs text-slate-500">Sem fatura</span>
+                          )}
 
-                        {onDeleteCycle && cycle && (
-                          <button
-                            type="button"
-                            onClick={() => onDeleteCycle(provider, cycle)}
-                            title="Excluir registro deste mês"
-                            aria-label={`Excluir registro ${provider.name} (${referenceMonth})`}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-rose-950/70 text-rose-300 border border-slate-700 hover:border-rose-500/40 transition-colors cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            Excluir
-                          </button>
-                        )}
+                          {cycle?.receipt_drive_url && (
+                            <a
+                              href={cycle.receipt_drive_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 hover:bg-emerald-500/20"
+                            >
+                              Comprovante <ExternalLink className="w-3 h-3" />
+                            </a>
+                          )}
+                        </div>
+                      </td>
 
-                        {provider.mode !== 'MANUAL_REMINDER' && (
-                          <button
-                            type="button"
-                            onClick={() => onTriggerProvider(provider)}
-                            disabled={triggeringId === provider.id}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
-                          >
-                            <Play className="w-3.5 h-3.5" />
-                            {triggeringId === provider.id ? 'Buscando...' : 'Capturar'}
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
+                      <td className="py-4 px-6 text-right">
+                        <div className="inline-flex items-center justify-end gap-1.5 flex-nowrap">
+                          {onEditCycle && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onEditCycle(provider, cycle ?? null, referenceMonth)
+                              }
+                              title="Editar conta / comprovante deste mês"
+                              aria-label={`Editar conta ${provider.name} (${referenceMonth})`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 transition-colors cursor-pointer"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                              Editar
+                            </button>
+                          )}
+
+                          {onDeleteCycle && cycle && (
+                            <button
+                              type="button"
+                              onClick={() => onDeleteCycle(provider, cycle)}
+                              title="Excluir registro deste mês"
+                              aria-label={`Excluir registro ${provider.name} (${referenceMonth})`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-rose-950/70 text-rose-300 border border-slate-700 hover:border-rose-500/40 transition-colors cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              Excluir
+                            </button>
+                          )}
+
+                          {provider.mode !== 'MANUAL_REMINDER' && (
+                            <button
+                              type="button"
+                              onClick={() => onTriggerProvider(provider)}
+                              disabled={triggeringId === provider.id || isRunActive}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              {run?.state === 'queued' ? (
+                                <>
+                                  <progress
+                                    className="cururu-spinner"
+                                    aria-label="Na fila"
+                                  />
+                                  Na fila...
+                                </>
+                              ) : run?.state === 'running' ? (
+                                <>
+                                  <progress
+                                    className="cururu-spinner"
+                                    aria-label="Rodando"
+                                  />
+                                  {`Rodando (${
+                                    run.currentStep > 0 && run.totalSteps > 0
+                                      ? `${run.currentStep}/${run.totalSteps}`
+                                      : '...'
+                                  })`}
+                                </>
+                              ) : triggeringId === provider.id ? (
+                                <>
+                                  <progress
+                                    className="cururu-spinner"
+                                    aria-label="Enviando"
+                                  />
+                                  Buscando...
+                                </>
+                              ) : (
+                                <>
+                                  <Play className="w-3.5 h-3.5" />
+                                  Capturar
+                                </>
+                              )}
+                            </button>
+                          )}
+
+                          {run && onToggleLiveExpand && (
+                            <button
+                              type="button"
+                              onClick={() => onToggleLiveExpand(provider.id)}
+                              className="inline-flex items-center px-2.5 py-1.5 rounded-lg text-xs font-medium bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/30 transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              {isRunActive ? 'Ver rodando' : 'Ver logs'}
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+
+                    {run && (isRunActive || isExpanded) && (
+                      <tr className="bg-slate-950/60">
+                        <td colSpan={7} className="px-6 py-3">
+                          <LiveCapturePanel
+                            run={run}
+                            defaultOpen={isExpanded}
+                            onToggle={(open) => onToggleLiveExpand?.(provider.id, open)}
+                            compact
+                          />
+                        </td>
+                      </tr>
+                    )}
+                  </React.Fragment>
                 );
               })}
             </tbody>
@@ -547,6 +678,9 @@ export const MonthlyOverview: React.FC<MonthlyOverviewProps> = ({
         onEditCycle={onEditCycle}
         onDeleteCycle={onDeleteCycle}
         triggeringId={triggeringId}
+        liveRuns={liveRuns}
+        expandedLiveIds={expandedLiveIds}
+        onToggleLiveExpand={onToggleLiveExpand}
       />
     </div>
   );

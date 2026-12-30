@@ -105,6 +105,31 @@ export function sanitizeFileNameSegment(raw: string): string {
 }
 
 /**
+ * Sanitizes a folderPath + fileName into a safe Supabase Storage object key.
+ * Splits every segment on `/`, strips diacritics (NFD), removes `#`, replaces
+ * characters outside `[a-zA-Z0-9._-]` with `_`, and collapses/trims underscores per segment.
+ */
+export function sanitizeSupabaseStorageKey(
+  folderPath: string[],
+  fileName: string
+): string {
+  const sanitizeSegment = (raw: string): string =>
+    raw
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/#/g, '')
+      .replace(/[^a-zA-Z0-9._-]+/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^_+|_+$/g, '');
+
+  return [...folderPath, fileName]
+    .flatMap((segment) => segment.split('/'))
+    .map((segment) => sanitizeSegment(segment))
+    .filter((segment) => segment.length > 0)
+    .join('/');
+}
+
+/**
  * Builds the standardized filename:
  * `{YYYY-MM}_{CATEGORIA}_{NOME_PROVEDOR}_{TIPO}.{ext}`
  */
@@ -354,6 +379,142 @@ export class GoogleDriveService {
     return (res.data.files ?? []).filter(
       (f): f is { id: string; name: string } => Boolean(f.id && f.name)
     );
+  }
+
+  /**
+   * Lists all non-trashed direct child files inside `folderId` (supports Shared Drives and pagination).
+   */
+  async listFilesInFolder(folderId: string): Promise<
+    Array<{
+      id: string;
+      name: string;
+      mimeType: string;
+      modifiedTime: string;
+      size?: string;
+      webViewLink?: string;
+      parents?: string[];
+    }>
+  > {
+    if (!this.drive) return [];
+
+    const escapedFolderId = folderId.replace(/'/g, "\\'");
+    const query = [`'${escapedFolderId}' in parents`, `trashed = false`].join(
+      ' and '
+    );
+
+    const results: Array<{
+      id: string;
+      name: string;
+      mimeType: string;
+      modifiedTime: string;
+      size?: string;
+      webViewLink?: string;
+      parents?: string[];
+    }> = [];
+
+    let pageToken: string | undefined;
+    do {
+      const res = await this.drive.files.list({
+        q: query,
+        fields:
+          'nextPageToken, files(id, name, mimeType, modifiedTime, size, webViewLink, parents)',
+        pageSize: 100,
+        pageToken,
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+      });
+
+      for (const f of res.data.files ?? []) {
+        if (!f.id || !f.name) continue;
+        results.push({
+          id: f.id,
+          name: f.name,
+          mimeType: f.mimeType ?? 'application/octet-stream',
+          modifiedTime: f.modifiedTime ?? '',
+          size: f.size ?? undefined,
+          webViewLink: f.webViewLink ?? undefined,
+          parents: f.parents ?? undefined,
+        });
+      }
+
+      pageToken = res.data.nextPageToken ?? undefined;
+    } while (pageToken);
+
+    return results;
+  }
+
+  /**
+   * Lists direct child month folders inside the configured root folder.
+   */
+  async listMonthFoldersInRoot(): Promise<Array<{ id: string; name: string }>> {
+    if (!this.drive || !this.rootFolderId) return [];
+    return this.listChildFolders(this.rootFolderId);
+  }
+
+  /**
+   * Downloads the raw binary content of a Google Drive file as a `Buffer`.
+   */
+  async downloadFileBuffer(fileId: string): Promise<Buffer> {
+    if (!this.drive) {
+      throw new Error('Cliente Google Drive não inicializado.');
+    }
+
+    const res = await this.drive.files.get(
+      { fileId, alt: 'media', supportsAllDrives: true },
+      { responseType: 'arraybuffer' }
+    );
+
+    const data = res.data as ArrayBuffer | Uint8Array | Buffer;
+    if (Buffer.isBuffer(data)) return data;
+    if (data instanceof Uint8Array) return Buffer.from(data);
+    return Buffer.from(data);
+  }
+
+  /**
+   * Moves a file to `targetFolderId` and optionally renames it.
+   */
+  async moveAndRenameFile(params: {
+    fileId: string;
+    targetFolderId: string;
+    newName?: string;
+    currentParentIds?: string[];
+  }): Promise<{ id: string; name: string; webViewLink: string }> {
+    if (!this.drive) {
+      throw new Error('Cliente Google Drive não inicializado.');
+    }
+
+    let currentParents = params.currentParentIds;
+    if (!currentParents) {
+      const meta = await this.drive.files.get({
+        fileId: params.fileId,
+        fields: 'parents',
+        supportsAllDrives: true,
+      });
+      currentParents = meta.data.parents ?? [];
+    }
+
+    const removeParents = currentParents.filter(
+      (parentId) => parentId !== params.targetFolderId
+    );
+    const shouldAddParent = !currentParents.includes(params.targetFolderId);
+
+    const updated = await this.drive.files.update({
+      fileId: params.fileId,
+      addParents: shouldAddParent ? params.targetFolderId : undefined,
+      removeParents:
+        removeParents.length > 0 ? removeParents.join(',') : undefined,
+      requestBody: params.newName ? { name: params.newName } : undefined,
+      fields: 'id, name, webViewLink',
+      supportsAllDrives: true,
+    });
+
+    const id = updated.data.id ?? params.fileId;
+    return {
+      id,
+      name: updated.data.name ?? params.newName ?? '',
+      webViewLink:
+        updated.data.webViewLink ?? `https://drive.google.com/file/d/${id}/view`,
+    };
   }
 
   /**
@@ -633,7 +794,7 @@ export class GoogleDriveService {
       throw new Error('Cliente Supabase não configurado para upload no Storage.');
     }
 
-    const storagePath = [...folderPath, fileName].join('/');
+    const storagePath = sanitizeSupabaseStorageKey(folderPath, fileName);
     const { error } = await this.supabase.storage
       .from(this.supabaseBucket)
       .upload(storagePath, params.buffer, {

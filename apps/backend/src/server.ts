@@ -3,7 +3,13 @@ import cors from '@fastify/cors';
 import { webhookCallback } from 'grammy';
 import type { Bot } from 'grammy';
 import {
+  type BillCycleRow,
+  type BillProviderRow,
   CreateProviderInputSchema,
+  type LiveCaptureLogLevel,
+  type LiveCaptureLogLine,
+  type LiveCaptureRun,
+  type LiveCaptureState,
   type TypedSupabaseClient,
   type UpdateBillCycleInput,
   UpdateBillCycleInputSchema,
@@ -13,18 +19,150 @@ import {
   createSanitizedLogger,
   encryptSecretsMap,
   formatReferenceMonth,
+  isMissingColumnError,
   redactObject,
   sanitizeLogText,
+  stripOptionalBiCycleFields,
 } from '@secretaria/shared';
 import type { GitHubActionsTriggerService } from './services/github-trigger.js';
 import type { GoogleDriveService } from './services/drive.js';
+import type { DriveWatcherService } from './services/drive-watcher.js';
+import {
+  analyzeHouseAnomalies,
+  buildHouseContextSnapshot,
+  computeMonthlySplit,
+} from './services/house-analyzer.js';
+import { CururuAgentService } from './services/cururu-agent.js';
+import { resolvePrimaryGroupChatId } from './bot/telegram.js';
 
 const logger = createSanitizedLogger('fastify-server');
+
+const EXCLUDED_LIVE_LOG_STATUSES = new Set([
+  'BOT_GROUP_CONFIG',
+  'DRIVE_WATCHER_SEEN',
+  'DRIVE_WATCHER_INGESTED',
+  'DRIVE_WATCHER_UNCLASSIFIED',
+  'DRIVE_FALLBACK_BUCKET',
+  'DRIVE_SYNC_SUCCESS',
+  'DRIVE_SYNC_RETRY_FAILED',
+]);
+
+function mapLogStatusToLiveState(status: string): LiveCaptureState {
+  const upper = status.toUpperCase();
+  if (upper === 'QUEUED') return 'queued';
+  if (upper === 'RUNNING' || upper === 'WAITING_CAPTCHA') return 'running';
+  if (
+    upper === 'SUCCESS' ||
+    upper === 'NOT_FOUND_YET' ||
+    upper === 'MANUAL_REMINDER_SENT'
+  ) {
+    return 'completed';
+  }
+  return 'failed';
+}
+
+function inferLogLevel(
+  message: string,
+  fallbackLevel: LiveCaptureLogLevel
+): LiveCaptureLogLevel {
+  const lower = message.toLowerCase();
+  if (
+    message.includes('✗') ||
+    lower.includes('erro') ||
+    lower.includes('falh') ||
+    lower.includes('timeout')
+  ) {
+    return 'error';
+  }
+  if (
+    message.includes('✓') ||
+    lower.includes('conclu') ||
+    lower.includes('sucesso') ||
+    lower.includes('capturada')
+  ) {
+    return 'success';
+  }
+  if (
+    lower.includes('aviso') ||
+    lower.includes('retry') ||
+    lower.includes('backoff') ||
+    lower.includes('aguardando')
+  ) {
+    return 'warn';
+  }
+  return fallbackLevel;
+}
+
+export function parseLiveLogLines(
+  rawMessage: string,
+  fallbackTimestamp: string,
+  defaultLevel: LiveCaptureLogLevel
+): LiveCaptureLogLine[] {
+  if (!rawMessage.trim()) return [];
+
+  const fallbackTime = fallbackTimestamp.slice(11, 19) || fallbackTimestamp;
+  return rawMessage
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const matched = line.match(
+        /^\[(\d{2}:\d{2}:\d{2})\]\s*(?:\[([^\]]+)\]\s*)?(.*)$/
+      );
+      if (matched) {
+        const [, timeStr, stepStr, rest] = matched;
+        const msg = rest.trim() || line;
+        return {
+          timestamp: timeStr,
+          step: stepStr?.trim() || null,
+          message: msg,
+          level: inferLogLevel(msg, defaultLevel),
+        };
+      }
+      return {
+        timestamp: fallbackTime,
+        step: null,
+        message: line,
+        level: inferLogLevel(line, defaultLevel),
+      };
+    });
+}
+
+function parseStepProgressFromReached(
+  stepReached: string | null | undefined,
+  logs: LiveCaptureLogLine[],
+  totalSteps: number
+): { currentStep: number; currentStepLabel: string | null } {
+  const stepMatch = (stepReached ?? '').match(/^STEP_(\d+)/i);
+  let currentStep = stepMatch ? Number.parseInt(stepMatch[1], 10) : 0;
+
+  if (currentStep === 0) {
+    for (let i = logs.length - 1; i >= 0; i--) {
+      const ratioMatch = (logs[i].step ?? '').match(/^(\d+)\s*\/\s*(\d+)$/);
+      if (ratioMatch) {
+        currentStep = Number.parseInt(ratioMatch[1], 10);
+        break;
+      }
+    }
+  }
+
+  const lastLog = logs.length > 0 ? logs[logs.length - 1] : null;
+  const currentStepLabel =
+    lastLog?.message ?? (stepReached ? stepReached.replace(/_/g, ' ') : null);
+
+  return {
+    currentStep:
+      totalSteps > 0 ? Math.min(currentStep, totalSteps) : currentStep,
+    currentStepLabel,
+  };
+}
 
 export interface ServerDependencies {
   supabase: TypedSupabaseClient;
   githubTrigger: GitHubActionsTriggerService;
   driveService?: GoogleDriveService;
+  driveWatcher?: DriveWatcherService;
+  cururuAgent?: CururuAgentService;
   telegramBot?: Bot;
   webhookSecret?: string;
 }
@@ -120,14 +258,22 @@ export async function buildFastifyServer(
           .limit(50),
       ]);
 
+      const providers = (providersRes.data ?? []).map((p) => ({
+        ...p,
+        encrypted_secrets: {},
+      })) as unknown as BillProviderRow[];
+      const cycles = (cyclesRes.data ?? []) as BillCycleRow[];
+      const allCycles = (allCyclesRes.data ?? []) as BillCycleRow[];
+      const splitSummary = computeMonthlySplit(providers, cycles, refMonth);
+      const anomalies = analyzeHouseAnomalies(providers, allCycles, refMonth);
+
       return reply.status(200).send({
-        providers: (providersRes.data ?? []).map((p) => ({
-          ...p,
-          encrypted_secrets: {},
-        })),
-        cycles: cyclesRes.data ?? [],
-        allCycles: allCyclesRes.data ?? [],
+        providers,
+        cycles,
+        allCycles,
         logs: logsRes.data ?? [],
+        splitSummary,
+        anomalies,
       });
     }
   );
@@ -249,11 +395,27 @@ export async function buildFastifyServer(
       ...normalizeCycleMutationFields(rest),
     };
 
-    const { data, error } = await deps.supabase
+    let { data, error } = await deps.supabase
       .from('bill_cycles')
       .upsert(payload, { onConflict: 'provider_id,reference_month' })
       .select('*')
       .single();
+
+    if (error && isMissingColumnError(error)) {
+      logger.warn(
+        'Colunas opcionais de BI ausentes em bill_cycles; reexecutando upsert sem campos de BI.'
+      );
+      const fallbackPayload = stripOptionalBiCycleFields(payload);
+      const retry = await deps.supabase
+        .from('bill_cycles')
+        .upsert(fallbackPayload as typeof payload, {
+          onConflict: 'provider_id,reference_month',
+        })
+        .select('*')
+        .single();
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error) {
       logger.error({ err: redactObject(error) }, 'Erro ao salvar ciclo no Supabase');
@@ -273,12 +435,27 @@ export async function buildFastifyServer(
     }
 
     const updates = normalizeCycleMutationFields(parsed.data);
-    const { data, error } = await deps.supabase
+    let { data, error } = await deps.supabase
       .from('bill_cycles')
       .update(updates)
       .eq('id', request.params.id)
       .select('*')
       .maybeSingle();
+
+    if (error && isMissingColumnError(error)) {
+      logger.warn(
+        'Colunas opcionais de BI ausentes em bill_cycles; reexecutando update sem campos de BI.'
+      );
+      const fallbackUpdates = stripOptionalBiCycleFields(updates);
+      const retry = await deps.supabase
+        .from('bill_cycles')
+        .update(fallbackUpdates as typeof updates)
+        .eq('id', request.params.id)
+        .select('*')
+        .maybeSingle();
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error) {
       logger.error({ err: redactObject(error) }, 'Erro ao atualizar ciclo no Supabase');
@@ -439,14 +616,251 @@ export async function buildFastifyServer(
         forceRun: true,
       });
 
+      let logId: string | null = null;
+      try {
+        let resolvedProviderId = body.provider_id ?? null;
+        if (!resolvedProviderId && body.provider_name) {
+          const { data: prov } = await deps.supabase
+            .from('bill_providers')
+            .select('id')
+            .ilike('name', `%${body.provider_name}%`)
+            .limit(1)
+            .maybeSingle();
+          resolvedProviderId = prov?.id ?? null;
+        }
+        if (!resolvedProviderId) {
+          const { data: firstProv } = await deps.supabase
+            .from('bill_providers')
+            .select('id')
+            .order('name')
+            .limit(1)
+            .maybeSingle();
+          resolvedProviderId = firstProv?.id ?? null;
+        }
+
+        if (resolvedProviderId) {
+          const nowIso = new Date().toISOString();
+          const hhmmss = nowIso.slice(11, 19);
+          const targetLabel = body.provider_name ?? 'Todas as contas ativas';
+          const { data: logRow } = await deps.supabase
+            .from('execution_logs')
+            .insert({
+              cycle_id: null,
+              provider_id: resolvedProviderId,
+              started_at: nowIso,
+              finished_at: null,
+              status: 'QUEUED',
+              step_reached: 'GITHUB_ACTIONS_QUEUED',
+              sanitized_message: `[${hhmmss}] [0/0] Captura enfileirada no GitHub Actions para ${targetLabel} (${referenceMonth}).`,
+              error_code: null,
+            })
+            .select('id')
+            .single();
+          logId = logRow?.id ?? null;
+        }
+      } catch (logErr) {
+        logger.warn(
+          { err: redactObject(logErr) },
+          'Falha não-fatal ao registrar log QUEUED de captura ao vivo'
+        );
+      }
+
       return reply.status(202).send({
         message: 'Workflow acionado com sucesso no GitHub Actions',
+        logId,
+        runState: 'queued' as LiveCaptureState,
         ...result,
       });
     } catch (err) {
       logger.error({ err: redactObject(err) }, 'Erro ao acionar GitHub Actions');
       return reply.status(500).send({
         error: 'Não foi possível acionar o workflow no GitHub Actions.',
+      });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // 4.1. Dashboard API: Live Capture Status (execution_logs + GitHub Actions)
+  // --------------------------------------------------------------------------
+  app.get('/api/workflows/live', async (_request, reply) => {
+    const cutoffIso = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+    const [providersRes, activeLogsRes, recentLogsRes, ghRuns] = await Promise.all([
+      deps.supabase
+        .from('bill_providers')
+        .select('id, name, workflow_steps')
+        .order('name'),
+      deps.supabase
+        .from('execution_logs')
+        .select('*')
+        .in('status', ['QUEUED', 'RUNNING', 'WAITING_CAPTCHA'])
+        .order('started_at', { ascending: false })
+        .limit(20),
+      deps.supabase
+        .from('execution_logs')
+        .select('*')
+        .gte('started_at', cutoffIso)
+        .order('started_at', { ascending: false })
+        .limit(40),
+      typeof deps.githubTrigger.listRecentWorkflowRuns === 'function'
+        ? deps.githubTrigger.listRecentWorkflowRuns(10).catch(() => [])
+        : Promise.resolve([]),
+    ]);
+
+    const providerMap = new Map<string, { name: string; totalSteps: number }>();
+    for (const p of providersRes.data ?? []) {
+      const stepsLen = Array.isArray(p.workflow_steps) ? p.workflow_steps.length : 0;
+      providerMap.set(p.id, { name: p.name, totalSteps: stepsLen });
+    }
+
+    const latestByProvider = new Map<string, (typeof recentLogsRes.data extends Array<infer T> | null ? T : never)>();
+    const combinedLogs = [...(activeLogsRes.data ?? []), ...(recentLogsRes.data ?? [])];
+    combinedLogs.sort((a, b) => b.started_at.localeCompare(a.started_at));
+
+    for (const row of combinedLogs) {
+      if (EXCLUDED_LIVE_LOG_STATUSES.has(row.status.toUpperCase())) continue;
+      if (!latestByProvider.has(row.provider_id)) {
+        latestByProvider.set(row.provider_id, row);
+      }
+    }
+
+    const activeGhRun =
+      ghRuns.find((r) => r.status === 'in_progress' || r.status === 'queued') ?? null;
+    const latestGhRun = activeGhRun ?? ghRuns[0] ?? null;
+
+    const runs: LiveCaptureRun[] = [];
+    for (const [providerId, row] of latestByProvider.entries()) {
+      const meta = providerMap.get(providerId) ?? {
+        name: providerId,
+        totalSteps: 0,
+      };
+      const state = mapLogStatusToLiveState(row.status);
+      const defaultLevel: LiveCaptureLogLevel =
+        state === 'failed'
+          ? 'error'
+          : state === 'completed'
+            ? 'success'
+            : state === 'queued'
+              ? 'warn'
+              : 'info';
+      const parsedLogs = parseLiveLogLines(
+        row.sanitized_message,
+        row.started_at,
+        defaultLevel
+      );
+      const { currentStep, currentStepLabel } = parseStepProgressFromReached(
+        row.step_reached,
+        parsedLogs,
+        meta.totalSteps
+      );
+
+      const refMonthMatch = row.sanitized_message.match(/\b(20\d{2}-(?:0[1-9]|1[0-2]))\b/);
+      const matchedGh =
+        state === 'queued' || state === 'running' ? activeGhRun : latestGhRun;
+
+      const ghStepInfo =
+        state === 'running' && matchedGh?.jobs?.[0]?.steps
+          ? matchedGh.jobs[0].steps.find((s) => s.status === 'in_progress')
+          : undefined;
+
+      runs.push({
+        providerId,
+        providerName: meta.name,
+        referenceMonth: refMonthMatch?.[1] ?? formatReferenceMonth(),
+        state,
+        currentStep,
+        totalSteps: meta.totalSteps,
+        currentStepLabel: currentStepLabel ?? ghStepInfo?.name ?? null,
+        logId: row.id,
+        githubRunId: matchedGh?.runId ?? null,
+        githubRunUrl: matchedGh?.htmlUrl ?? null,
+        startedAt: row.started_at,
+        updatedAt: row.finished_at ?? row.started_at,
+        logs: parsedLogs,
+      });
+    }
+
+    const activeCount = runs.filter(
+      (r) => r.state === 'queued' || r.state === 'running'
+    ).length;
+
+    return reply.status(200).send({
+      runs,
+      activeCount,
+      polledAt: new Date().toISOString(),
+    });
+  });
+
+  // --------------------------------------------------------------------------
+  // 4.2. Assistant Wake-Up Endpoint (Weekly Cron & On-Demand Drive Scan + Briefing)
+  // --------------------------------------------------------------------------
+  app.post<{
+    Body?: {
+      reference_month?: string;
+      reference_months?: string[];
+      organize_loose_files?: boolean;
+      dry_run?: boolean;
+    };
+  }>('/api/assistant/wake-up', async (request, reply) => {
+    const requiredWakeSecret = process.env.ASSISTANT_WAKEUP_SECRET ?? '';
+    const allowedSecrets = [requiredWakeSecret, expectedSecret].filter(Boolean);
+    if (allowedSecrets.length > 0) {
+      const provided = request.headers['x-cururu-secret'];
+      if (typeof provided !== 'string' || !allowedSecrets.includes(provided)) {
+        logger.warn('Tentativa não autorizada de acionar /api/assistant/wake-up');
+        return reply.status(401).send({ error: 'Unauthorized wake-up secret' });
+      }
+    }
+
+    const body = request.body ?? {};
+    const agent = deps.cururuAgent ?? new CururuAgentService();
+
+    try {
+      const scanReport = deps.driveWatcher
+        ? await deps.driveWatcher.scanForNewFiles({
+            referenceMonths: body.reference_months,
+            organizeLooseFiles: body.organize_loose_files ?? true,
+          })
+        : null;
+
+      const snapshot = await buildHouseContextSnapshot(
+        deps.supabase,
+        body.reference_month
+      );
+      const message = await agent.generateWakeUpBriefing({
+        snapshot,
+        scanReport,
+      });
+
+      let chatId: string | null = null;
+      let sentToTelegram = false;
+      if (!body.dry_run && deps.telegramBot) {
+        chatId = await resolvePrimaryGroupChatId(deps.supabase);
+        if (chatId) {
+          await deps.telegramBot.api.sendMessage(chatId, message);
+          sentToTelegram = true;
+        } else {
+          logger.warn(
+            'Nenhum Chat ID de grupo configurado/detectado para enviar briefing semanal da Cururu.'
+          );
+        }
+      }
+
+      return reply.status(200).send({
+        ok: true,
+        chatId,
+        sentToTelegram,
+        scanReport,
+        split: snapshot.split,
+        anomalies: snapshot.anomalies,
+        message,
+      });
+    } catch (err) {
+      logger.error(
+        { err: redactObject(err) },
+        'Erro ao executar rotina de acordar da Secretaria Cururu'
+      );
+      return reply.status(500).send({
+        error: 'Falha ao executar rotina de acordar da assistente.',
       });
     }
   });

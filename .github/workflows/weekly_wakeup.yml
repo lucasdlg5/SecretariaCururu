@@ -1,0 +1,49 @@
+name: Weekly Assistant Wake-Up & Drive Scan
+
+on:
+  schedule:
+    # Executa 1x por semana: segundas-feiras às 12:00 UTC (09:00 BRT)
+    - cron: "0 12 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  weekly-wakeup:
+    name: Wake Up Render Backend & Trigger Weekly Assistant Digest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Call POST /api/assistant/wake-up with cold-start retries
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL || 'https://secretaria-cururu-backend.onrender.com' }}
+          CURURU_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
+        run: |
+          set -euo pipefail
+          ENDPOINT="${BACKEND_URL%/}/api/assistant/wake-up"
+
+          for attempt in 1 2 3; do
+            echo "Attempt ${attempt}/3: POST ${ENDPOINT}"
+            HTTP_CODE=$(curl -sS -o /tmp/wakeup_response.txt -w "%{http_code}" \
+              --max-time 90 \
+              -X POST "${ENDPOINT}" \
+              -H "Content-Type: application/json" \
+              -H "X-Cururu-Secret: ${CURURU_SECRET}" \
+              -d '{}' || echo "000")
+
+            echo "HTTP status: ${HTTP_CODE}"
+            if [ "${HTTP_CODE}" -ge 200 ] && [ "${HTTP_CODE}" -lt 300 ]; then
+              echo "Weekly wake-up completed successfully."
+              exit 0
+            fi
+
+            if [ "${attempt}" -lt 3 ]; then
+              echo "Cold start or transient error (HTTP ${HTTP_CODE}). Waiting 15s before retry..."
+              sleep 15
+            fi
+          done
+
+          echo "Failed to wake up backend after 3 attempts (last HTTP status: ${HTTP_CODE})."
+          exit 1
