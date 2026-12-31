@@ -1713,8 +1713,12 @@ export async function sendCapturedInvoiceNotification(params: {
   driveUrl: string;
   pdfBuffer: Buffer;
   fileName: string;
+  chatIds?: string[];
 }): Promise<void> {
-  const targetChats = getSendableTelegramChatIds();
+  const targetChats =
+    params.chatIds && params.chatIds.length > 0
+      ? params.chatIds
+      : getSendableTelegramChatIds();
   const dueLabel = params.dueDate
     ? params.dueDate.slice(5, 10).split('-').reverse().join('/')
     : 'a definir';

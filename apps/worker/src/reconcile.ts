@@ -637,6 +637,7 @@ export async function reconcileSingleProvider(
     });
 
     if (bot) {
+      const targetChatIds = await resolveWorkerTelegramChatIds(supabase);
       await sendCapturedInvoiceNotification({
         bot,
         providerName: provider.name,
@@ -646,6 +647,7 @@ export async function reconcileSingleProvider(
         driveUrl: uploaded.webViewLink,
         pdfBuffer: result.pdfBuffer,
         fileName: uploaded.fileName,
+        chatIds: targetChatIds,
       });
     }
   } catch (err) {
