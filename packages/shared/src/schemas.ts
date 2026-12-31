@@ -229,3 +229,88 @@ export const UpdateExecutionLogInputSchema = z.object({
   error_code: z.string().max(80).nullable().optional(),
 });
 export type UpdateExecutionLogInput = z.infer<typeof UpdateExecutionLogInputSchema>;
+
+// ============================================================================
+// 6. Live Capture Streaming/Polling & Assistant Insight Schemas
+// ============================================================================
+export const LiveCaptureStateSchema = z.enum([
+  'queued',
+  'running',
+  'completed',
+  'failed',
+]);
+export type LiveCaptureState = z.infer<typeof LiveCaptureStateSchema>;
+
+export const LiveCaptureLogLevelSchema = z.enum([
+  'info',
+  'warn',
+  'error',
+  'success',
+]);
+export type LiveCaptureLogLevel = z.infer<typeof LiveCaptureLogLevelSchema>;
+
+export const LiveCaptureLogLineSchema = z.object({
+  timestamp: z.string(),
+  step: z.string().nullable().optional(),
+  message: z.string(),
+  level: LiveCaptureLogLevelSchema,
+});
+export type LiveCaptureLogLine = z.infer<typeof LiveCaptureLogLineSchema>;
+
+export const LiveCaptureRunSchema = z.object({
+  providerId: z.string(),
+  providerName: z.string(),
+  referenceMonth: z.string(),
+  state: LiveCaptureStateSchema,
+  currentStep: z.number().int().min(0),
+  totalSteps: z.number().int().min(0),
+  currentStepLabel: z.string().nullable(),
+  logId: z.string().nullable(),
+  githubRunId: z.number().int().nullable(),
+  githubRunUrl: z.string().nullable(),
+  startedAt: z.string(),
+  updatedAt: z.string(),
+  logs: z.array(LiveCaptureLogLineSchema),
+});
+export type LiveCaptureRun = z.infer<typeof LiveCaptureRunSchema>;
+
+export const BillSplitSummarySchema = z.object({
+  referenceMonth: z.string(),
+  totalCents: z.number().int().min(0),
+  paidCents: z.number().int().min(0),
+  openCents: z.number().int().min(0),
+  reznoShareCents: z.number().int().min(0),
+  asminnShareCents: z.number().int().min(0),
+  paidCount: z.number().int().min(0),
+  totalProvidersCount: z.number().int().min(0),
+  missingProviders: z.array(z.string()),
+});
+export type BillSplitSummary = z.infer<typeof BillSplitSummarySchema>;
+
+export const AnomalySeveritySchema = z.enum(['info', 'warning', 'alert']);
+export type AnomalySeverity = z.infer<typeof AnomalySeveritySchema>;
+
+export const AnomalyKindSchema = z.enum([
+  'AMOUNT_SPIKE',
+  'CONSUMPTION_SPIKE',
+  'TARIFF_JUMP',
+  'FIXED_BILL_CHANGE',
+  'MISSING_BILL',
+  'DUE_SOON',
+]);
+export type AnomalyKind = z.infer<typeof AnomalyKindSchema>;
+
+export const AnomalyInsightSchema = z.object({
+  providerId: z.string(),
+  providerName: z.string(),
+  category: BillCategorySchema,
+  referenceMonth: z.string(),
+  severity: AnomalySeveritySchema,
+  kind: AnomalyKindSchema,
+  currentAmountCents: z.number().int().nullable(),
+  baselineAmountCents: z.number().int().nullable(),
+  percentChange: z.number().nullable(),
+  summary: z.string(),
+  possibleCauseHint: z.string().nullable(),
+});
+export type AnomalyInsight = z.infer<typeof AnomalyInsightSchema>;

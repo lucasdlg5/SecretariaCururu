@@ -9,8 +9,10 @@ import {
   decryptSecretsMap,
   formatCentsToBrl,
   formatReferenceMonth,
+  isMissingColumnError,
   predictDueDateFromHistory,
   sanitizeLogText,
+  stripOptionalBiCycleFields,
 } from '@secretaria/shared';
 import {
   GoogleDriveService,
@@ -25,6 +27,9 @@ import {
 import { extractMetadataFromInvoicePdf } from './pdf-extractor.js';
 
 const logger = createSanitizedLogger('worker-reconcile');
+
+const MAX_LIVE_LOG_CHARS = 3800;
+const QUEUED_LOG_REUSE_WINDOW_MS = 20 * 60 * 1000;
 
 /**
  * Exponential backoff delays for transient network/timeout failures within an execution:
@@ -98,16 +103,146 @@ export async function runWithExponentialBackoff<T>(
   throw lastError;
 }
 
-async function notifyTelegramChats(bot: Bot | null, markdownText: string): Promise<void> {
+/**
+ * Updates a `bill_cycles` row safely, stripping optional BI columns (migration 0003)
+ * and retrying once if the remote PostgREST schema cache lacks those columns.
+ */
+export async function updateCycleSafe(
+  supabase: TypedSupabaseClient,
+  cycleId: string,
+  payload: Record<string, unknown>
+): Promise<BillCycleRow> {
+  let { data, error } = await supabase
+    .from('bill_cycles')
+    .update(payload as Partial<BillCycleRow>)
+    .eq('id', cycleId)
+    .select('*')
+    .single();
+
+  if (error && isMissingColumnError(error)) {
+    const stripped = stripOptionalBiCycleFields(payload);
+    logger.warn(
+      { cycleId, err: sanitizeLogText(error.message) },
+      'Coluna opcional ausente em bill_cycles; reexecutando update sem colunas BI.'
+    );
+    ({ data, error } = await supabase
+      .from('bill_cycles')
+      .update(stripped as Partial<BillCycleRow>)
+      .eq('id', cycleId)
+      .select('*')
+      .single());
+  }
+
+  if (error || !data) {
+    const msg = `Falha ao atualizar bill_cycles (${cycleId}): ${error?.message ?? 'resposta vazia'}`;
+    logger.error({ cycleId, err: sanitizeLogText(msg) }, msg);
+    throw new Error(msg);
+  }
+
+  return data;
+}
+
+/**
+ * Resolves sendable Telegram chat IDs combining persisted `BOT_GROUP_CONFIG` from `execution_logs`,
+ * `TELEGRAM_GROUP_CHAT_ID`, and `getSendableTelegramChatIds()`.
+ * Prefers numeric chat IDs exclusively whenever at least one numeric ID exists to avoid spamming usernames.
+ */
+export async function resolveWorkerTelegramChatIds(
+  supabase: TypedSupabaseClient
+): Promise<string[]> {
+  const candidates = new Set<string>();
+
+  try {
+    const { data: configRows } = await supabase
+      .from('execution_logs')
+      .select('sanitized_message')
+      .eq('status', 'BOT_GROUP_CONFIG')
+      .eq('step_reached', 'TELEGRAM_GROUP_CHAT_ID')
+      .order('created_at', { ascending: false })
+      .limit(5);
+
+    for (const row of configRows ?? []) {
+      const match = (row.sanitized_message ?? '').match(/-?\d{5,}/);
+      if (match?.[0]) {
+        candidates.add(match[0]);
+      }
+    }
+  } catch (err) {
+    logger.warn(
+      { err: sanitizeLogText(err instanceof Error ? err.message : String(err)) },
+      'Falha não-fatal ao consultar BOT_GROUP_CONFIG no Supabase.'
+    );
+  }
+
+  const envGroupChatId = process.env.TELEGRAM_GROUP_CHAT_ID?.trim();
+  if (envGroupChatId) {
+    for (const part of envGroupChatId.split(',')) {
+      const cleaned = part.trim();
+      if (cleaned) candidates.add(cleaned);
+    }
+  }
+
+  for (const chatId of getSendableTelegramChatIds()) {
+    candidates.add(chatId);
+  }
+
+  const all = [...candidates];
+  const numericOnly = all.filter((id) => /^-?\d+$/.test(id));
+  return numericOnly.length > 0 ? numericOnly : all;
+}
+
+function formatLiveTimestamp(date: Date = new Date()): string {
+  try {
+    return date.toLocaleTimeString('pt-BR', {
+      timeZone: 'America/Sao_Paulo',
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  } catch {
+    return date.toISOString().slice(11, 19);
+  }
+}
+
+function formatCappedLogMessage(
+  lines: string[],
+  maxChars: number = MAX_LIVE_LOG_CHARS
+): string {
+  const joined = lines.join('\n');
+  if (joined.length <= maxChars) return joined;
+
+  const kept: string[] = [];
+  let currentLength = 0;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    const extra = kept.length === 0 ? line.length : line.length + 1;
+    if (currentLength + extra > maxChars - 16) {
+      break;
+    }
+    kept.unshift(line);
+    currentLength += extra;
+  }
+  return `...\n${kept.join('\n')}`;
+}
+
+async function notifyTelegramChats(
+  bot: Bot | null,
+  supabase: TypedSupabaseClient,
+  markdownText: string
+): Promise<void> {
   if (!bot) return;
-  const chats = getSendableTelegramChatIds();
+  const chats = await resolveWorkerTelegramChatIds(supabase);
   for (const chatId of chats) {
     try {
       await bot.api.sendMessage(chatId, markdownText, { parse_mode: 'Markdown' });
     } catch (err) {
       logger.warn(
-        { chatId, err: err instanceof Error ? err.message : String(err) },
-        'Falha não-fatal ao enviar mensagem no Telegram (configure o Chat ID numérico em TELEGRAM_ALLOWED_CHAT_IDS).'
+        {
+          chatId,
+          err: sanitizeLogText(err instanceof Error ? err.message : String(err)),
+        },
+        'Falha não-fatal ao enviar mensagem no Telegram (configure o Chat ID numérico em TELEGRAM_ALLOWED_CHAT_IDS ou TELEGRAM_GROUP_CHAT_ID).'
       );
     }
   }
@@ -173,21 +308,11 @@ export async function reconcileSingleProvider(
     }
     cycle = inserted;
   } else {
-    const { data: updated, error: updateErr } = await supabase
-      .from('bill_cycles')
-      .update({
-        status: 'RUNNING',
-        attempt_count: existingCycle.attempt_count + 1,
-        last_attempt_at: startedAt,
-      })
-      .eq('id', existingCycle.id)
-      .select('*')
-      .single();
-
-    if (updateErr || !updated) {
-      throw new Error(`Falha ao atualizar ciclo para ${provider.name}`);
-    }
-    cycle = updated;
+    cycle = await updateCycleSafe(supabase, existingCycle.id, {
+      status: 'RUNNING',
+      attempt_count: existingCycle.attempt_count + 1,
+      last_attempt_at: startedAt,
+    });
   }
 
   // 1.5 Fetch historical cycles of this provider for due date & amount prediction
@@ -207,35 +332,29 @@ export async function reconcileSingleProvider(
 
   // 2. Handle MANUAL_REMINDER mode (Condomínio, Aluguel, IPTU)
   if (provider.mode === 'MANUAL_REMINDER') {
-    await supabase
-      .from('bill_cycles')
-      .update({
-        status: 'MANUAL_REQUIRED',
-        due_date: duePrediction.predictedDueDate,
-        predicted_due_date: duePrediction.predictedDueDate,
-        amount_cents: cycle.amount_cents ?? duePrediction.predictedAmountCents,
-      })
-      .eq('id', cycle.id);
+    await updateCycleSafe(supabase, cycle.id, {
+      status: 'MANUAL_REQUIRED',
+      due_date: duePrediction.predictedDueDate,
+      predicted_due_date: duePrediction.predictedDueDate,
+      amount_cents: cycle.amount_cents ?? duePrediction.predictedAmountCents,
+    });
 
     const formattedPredictedDue = duePrediction.predictedDueDate
       .split('-')
       .reverse()
       .join('/');
 
+    const estimatedPart = duePrediction.predictedAmountCents
+      ? ` (~${formatCentsToBrl(duePrediction.predictedAmountCents)})`
+      : '';
+
     await notifyTelegramChats(
       bot,
+      supabase,
       [
-        `🔔 *Lembrete Mensal de Conta Manual*`,
-        `• *Conta:* ${provider.name} (${referenceMonth})`,
-        `• *🔮 Vencimento Previsto:* *${formattedPredictedDue}* _(${duePrediction.explanation})_`,
-        duePrediction.predictedAmountCents
-          ? `• *Valor Estimado (Histórico):* ${formatCentsToBrl(duePrediction.predictedAmountCents)}`
-          : '',
-        '',
-        `Por favor, envie o PDF ou foto do boleto aqui no chat para arquivar na pasta \`Faturas\` e registrar o ciclo como \`PDF_CAPTURED\`.`,
-      ]
-        .filter(Boolean)
-        .join('\n')
+        `🔔 Oi! Lembrando de *${provider.name}* (${referenceMonth}) — vence por volta de *${formattedPredictedDue}*${estimatedPart}.`,
+        `Assim que chegar o boleto ou comprovante, manda aqui no chat que eu salvo!`,
+      ].join('\n')
     );
 
     await supabase.from('execution_logs').insert({
@@ -254,9 +373,150 @@ export async function reconcileSingleProvider(
   const decryptedSecrets = decryptSecretsMap(provider.encrypted_secrets ?? {});
   const secretValues = Object.values(decryptedSecrets);
 
+  // 4. Initialize or reuse recent QUEUED execution_logs row for live capture progress
+  const liveLogLines: string[] = [
+    `[${formatLiveTimestamp()}] Iniciando captura...`,
+  ];
+  let liveLogId: string | null = null;
+
+  const pushLiveLogLine = (rawLine: string): string => {
+    const clean = sanitizeLogText(rawLine, secretValues);
+    liveLogLines.push(clean);
+    return formatCappedLogMessage(liveLogLines);
+  };
+
+  try {
+    const queuedCutoffIso = new Date(
+      Date.now() - QUEUED_LOG_REUSE_WINDOW_MS
+    ).toISOString();
+    const { data: queuedRows } = await supabase
+      .from('execution_logs')
+      .select('id')
+      .eq('provider_id', provider.id)
+      .eq('status', 'QUEUED')
+      .gte('created_at', queuedCutoffIso)
+      .order('created_at', { ascending: false })
+      .limit(1);
+
+    const existingQueuedId = queuedRows?.[0]?.id ?? null;
+    if (existingQueuedId) {
+      const { error: reuseErr } = await supabase
+        .from('execution_logs')
+        .update({
+          cycle_id: cycle.id,
+          started_at: startedAt,
+          finished_at: null,
+          status: 'RUNNING',
+          step_reached: 'STEP_0_INIT',
+          sanitized_message: formatCappedLogMessage(liveLogLines),
+          error_code: null,
+        })
+        .eq('id', existingQueuedId);
+
+      if (!reuseErr) {
+        liveLogId = existingQueuedId;
+      }
+    }
+
+    if (!liveLogId) {
+      const { data: createdLog } = await supabase
+        .from('execution_logs')
+        .insert({
+          cycle_id: cycle.id,
+          provider_id: provider.id,
+          started_at: startedAt,
+          finished_at: null,
+          status: 'RUNNING',
+          step_reached: 'STEP_0_INIT',
+          sanitized_message: formatCappedLogMessage(liveLogLines),
+          error_code: null,
+        })
+        .select('id')
+        .single();
+
+      liveLogId = createdLog?.id ?? null;
+    }
+  } catch (initLogErr) {
+    logger.warn(
+      {
+        provider: provider.name,
+        err: sanitizeLogText(
+          initLogErr instanceof Error ? initLogErr.message : String(initLogErr),
+          secretValues
+        ),
+      },
+      'Falha não-fatal ao iniciar log ao vivo em execution_logs.'
+    );
+  }
+
+  const updateLiveLogProgress = async (
+    stepReached: string,
+    message: string
+  ): Promise<void> => {
+    if (!liveLogId) return;
+    try {
+      await supabase
+        .from('execution_logs')
+        .update({
+          step_reached: stepReached,
+          sanitized_message: message,
+        })
+        .eq('id', liveLogId);
+    } catch {
+      // Never break workflow execution on progress log write errors
+    }
+  };
+
+  const finalizeLiveLog = async (params: {
+    status: string;
+    stepReached: string;
+    finishedAt: string;
+    finalLine: string;
+    errorCode?: string | null;
+  }): Promise<void> => {
+    const cappedMessage = pushLiveLogLine(
+      `[${formatLiveTimestamp(new Date(params.finishedAt))}] ${params.finalLine}`
+    );
+
+    if (liveLogId) {
+      const { error: updateLogErr } = await supabase
+        .from('execution_logs')
+        .update({
+          finished_at: params.finishedAt,
+          status: params.status,
+          step_reached: params.stepReached,
+          sanitized_message: cappedMessage,
+          error_code: params.errorCode ?? null,
+        })
+        .eq('id', liveLogId);
+
+      if (!updateLogErr) {
+        return;
+      }
+    }
+
+    await supabase.from('execution_logs').insert({
+      cycle_id: cycle.id,
+      provider_id: provider.id,
+      started_at: startedAt,
+      finished_at: params.finishedAt,
+      status: params.status,
+      step_reached: params.stepReached,
+      sanitized_message: cappedMessage,
+      error_code: params.errorCode ?? null,
+    });
+  };
+
   try {
     const result = await runWithExponentialBackoff(
-      async () => {
+      async (attemptIndex) => {
+        if (attemptIndex > 0) {
+          const retryMsg = pushLiveLogLine(
+            `[${formatLiveTimestamp()}] Tentativa ${attemptIndex + 1} após falha transitória...`
+          );
+          await updateLiveLogProgress('RETRY_BACKOFF', retryMsg);
+        }
+
         const context = await browser.newContext({ acceptDownloads: true });
         const page = await context.newPage();
         try {
@@ -267,9 +527,25 @@ export async function reconcileSingleProvider(
             portalUrl: provider.portal_url,
             decryptedSecrets,
             supabase,
+            onStepProgress: async (evt) => {
+              const ts = formatLiveTimestamp();
+              let line: string;
+              if (evt.status === 'started') {
+                line = `[${ts}] [${evt.stepIndex}/${evt.totalSteps}] ${evt.description}`;
+              } else if (evt.status === 'completed') {
+                line = `[${ts}] [${evt.stepIndex}/${evt.totalSteps}] ${evt.description} ✓`;
+              } else {
+                const errSuffix = evt.error
+                  ? ` — ${sanitizeLogText(evt.error, secretValues)}`
+                  : '';
+                line = `[${ts}] [${evt.stepIndex}/${evt.totalSteps}] ${evt.description} ✗${errSuffix}`;
+              }
+              const capped = pushLiveLogLine(line);
+              await updateLiveLogProgress(evt.stepKey, capped);
+            },
             onSendCaptchaImage: async ({ providerName, imageBuffer }) => {
               if (!bot) return;
-              const chats = getSendableTelegramChatIds();
+              const chats = await resolveWorkerTelegramChatIds(supabase);
               for (const chatId of chats) {
                 try {
                   await bot.api.sendPhoto(
@@ -282,7 +558,13 @@ export async function reconcileSingleProvider(
                   );
                 } catch (err) {
                   logger.warn(
-                    { chatId, err: err instanceof Error ? err.message : String(err) },
+                    {
+                      chatId,
+                      err: sanitizeLogText(
+                        err instanceof Error ? err.message : String(err),
+                        secretValues
+                      ),
+                    },
                     'Falha não-fatal ao enviar foto de CAPTCHA no Telegram.'
                   );
                 }
@@ -291,15 +573,13 @@ export async function reconcileSingleProvider(
             onSendManualLinkRequired: async ({ providerName, portalUrl, reason }) => {
               await notifyTelegramChats(
                 bot,
+                supabase,
                 [
-                  `⚠️ *Ação Manual Necessária — ${providerName}*`,
-                  `• *Motivo:* ${reason}`,
-                  portalUrl ? `• *Link Direto do Portal:* [Acessar Portal](${portalUrl})` : '',
-                  '',
-                  `Baixe o PDF manualmente e encaminhe aqui no chat do bot.`,
-                ]
-                  .filter(Boolean)
-                  .join('\n')
+                  `⚠️ Preciso de uma ajudinha com *${providerName}*: ${reason}`,
+                  portalUrl
+                    ? `[Abrir portal](${portalUrl}) e manda o PDF aqui no chat quando baixar!`
+                    : `Baixa o PDF e manda aqui no chat quando puder!`,
+                ].join('\n')
               );
             },
           });
@@ -334,34 +614,30 @@ export async function reconcileSingleProvider(
       providerId: provider.id,
     });
 
-    await supabase
-      .from('bill_cycles')
-      .update({
-        status: 'PDF_CAPTURED',
-        amount_cents: finalAmountCents,
-        due_date: finalDueDate,
-        barcode_hash: pdfMeta.barcodeHash,
-        invoice_drive_file_id: uploaded.fileId,
-        invoice_drive_url: uploaded.webViewLink,
-      })
-      .eq('id', cycle.id);
+    await updateCycleSafe(supabase, cycle.id, {
+      status: 'PDF_CAPTURED',
+      amount_cents: finalAmountCents,
+      due_date: finalDueDate,
+      barcode_hash: pdfMeta.barcodeHash,
+      invoice_drive_file_id: uploaded.fileId,
+      invoice_drive_url: uploaded.webViewLink,
+    });
 
     const storageNote =
       uploaded.storageProvider === 'SUPABASE_STORAGE'
         ? `no Supabase Bucket (${uploaded.fileId}) com conciliação 6h agendada para o Google Drive`
         : `no Google Drive (${uploaded.fileName})`;
 
-    await supabase.from('execution_logs').insert({
-      cycle_id: cycle.id,
-      provider_id: provider.id,
-      started_at: startedAt,
-      finished_at: new Date().toISOString(),
+    await finalizeLiveLog({
       status: 'SUCCESS',
-      step_reached: result.lastStepReached,
-      sanitized_message: `Fatura capturada e salva ${storageNote}.`,
+      stepReached: result.lastStepReached,
+      finishedAt: new Date().toISOString(),
+      finalLine: `Fatura capturada e salva ${storageNote}.`,
+      errorCode: null,
     });
 
     if (bot) {
+      const targetChatIds = await resolveWorkerTelegramChatIds(supabase);
       await sendCapturedInvoiceNotification({
         bot,
         providerName: provider.name,
@@ -371,6 +647,7 @@ export async function reconcileSingleProvider(
         driveUrl: uploaded.webViewLink,
         pdfBuffer: result.pdfBuffer,
         fileName: uploaded.fileName,
+        chatIds: targetChatIds,
       });
     }
   } catch (err) {
@@ -383,39 +660,28 @@ export async function reconcileSingleProvider(
         'Fatura ainda não emitida no portal (NOT_FOUND_YET). Nova tentativa amanhã.'
       );
 
-      await supabase
-        .from('bill_cycles')
-        .update({ status: 'NOT_FOUND_YET' })
-        .eq('id', cycle.id);
+      await updateCycleSafe(supabase, cycle.id, { status: 'NOT_FOUND_YET' });
 
-      await supabase.from('execution_logs').insert({
-        cycle_id: cycle.id,
-        provider_id: provider.id,
-        started_at: startedAt,
-        finished_at: finishedAt,
+      await finalizeLiveLog({
         status: 'NOT_FOUND_YET',
-        step_reached: err.stepReached,
-        sanitized_message: sanitizeLogText(err.message, secretValues),
+        stepReached: err.stepReached,
+        finishedAt,
+        finalLine: sanitizeLogText(err.message, secretValues),
+        errorCode: null,
       });
       return;
     }
 
     // Case 2: CAPTCHA HITL timed out or interactive challenge -> MANUAL_REQUIRED
     if (err instanceof CaptchaManualRequiredError) {
-      await supabase
-        .from('bill_cycles')
-        .update({ status: 'MANUAL_REQUIRED' })
-        .eq('id', cycle.id);
+      await updateCycleSafe(supabase, cycle.id, { status: 'MANUAL_REQUIRED' });
 
-      await supabase.from('execution_logs').insert({
-        cycle_id: cycle.id,
-        provider_id: provider.id,
-        started_at: startedAt,
-        finished_at: finishedAt,
+      await finalizeLiveLog({
         status: 'MANUAL_REQUIRED',
-        step_reached: err.stepReached,
-        sanitized_message: sanitizeLogText(err.message, secretValues),
-        error_code: 'CAPTCHA_MANUAL_REQUIRED',
+        stepReached: err.stepReached,
+        finishedAt,
+        finalLine: sanitizeLogText(err.message, secretValues),
+        errorCode: 'CAPTCHA_MANUAL_REQUIRED',
       });
       return;
     }
@@ -431,39 +697,26 @@ export async function reconcileSingleProvider(
 
     const nextStatus = shouldEscalate ? 'MANUAL_REQUIRED' : 'PROVIDER_DOWN';
 
-    await supabase
-      .from('bill_cycles')
-      .update({ status: nextStatus })
-      .eq('id', cycle.id);
+    await updateCycleSafe(supabase, cycle.id, { status: nextStatus });
 
-    await supabase.from('execution_logs').insert({
-      cycle_id: cycle.id,
-      provider_id: provider.id,
-      started_at: startedAt,
-      finished_at: finishedAt,
+    await finalizeLiveLog({
       status: 'FAILED',
-      step_reached: stepReached,
-      sanitized_message: sanitizedMsg,
-      error_code: shouldEscalate ? 'ESCALATED_MANUAL_REQUIRED' : 'TRANSIENT_FAILURE',
+      stepReached,
+      finishedAt,
+      finalLine: sanitizedMsg,
+      errorCode: shouldEscalate ? 'ESCALATED_MANUAL_REQUIRED' : 'TRANSIENT_FAILURE',
     });
 
     if (shouldEscalate) {
       await notifyTelegramChats(
         bot,
+        supabase,
         [
-          `🚨 *Alerta de Falha na Captura Automática*`,
-          `• *Conta:* ${provider.name} (${referenceMonth})`,
-          `• *Tentativas Consecutivas:* ${cycle.attempt_count}/${provider.max_retry_days}`,
-          `• *Passo Onde Falhou:* \`${stepReached}\``,
-          `• *Diagnóstico Sanitizado:* \`${sanitizedMsg}\``,
+          `🚨 Não consegui baixar *${provider.name}* (${referenceMonth}) sozinha.`,
           provider.portal_url
-            ? `• *Link do Portal:* [Acessar Portal](${provider.portal_url})`
-            : '',
-          '',
-          `💡 *Sugestão:* Acesse o link acima, baixe o PDF da fatura e envie diretamente aqui no chat do bot.`,
-        ]
-          .filter(Boolean)
-          .join('\n')
+            ? `[Abrir portal](${provider.portal_url}) e manda o PDF aqui quando puder (detalhes técnicos estão no painel).`
+            : `Dá uma olhada no portal e manda o PDF aqui quando puder (detalhes técnicos estão no painel).`,
+        ].join('\n')
       );
     }
   }

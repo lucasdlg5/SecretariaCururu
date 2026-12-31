@@ -28,9 +28,11 @@ import {
   type BillCycleRow,
   type BillProviderRow,
   type CycleStatus,
+  type LiveCaptureRun,
   formatCentsToBrl,
   predictDueDateFromHistory,
 } from '@secretaria/shared';
+import { LiveCapturePanel } from './LiveCapturePanel.js';
 
 export interface MonthlyIndividualBreakdownSectionProps {
   providers: BillProviderRow[];
@@ -45,6 +47,9 @@ export interface MonthlyIndividualBreakdownSectionProps {
   ) => void;
   onDeleteCycle?: (provider: BillProviderRow, cycle: BillCycleRow) => void;
   triggeringId?: string | null;
+  liveRuns?: LiveCaptureRun[];
+  expandedLiveIds?: Record<string, boolean>;
+  onToggleLiveExpand?: (providerId: string, open?: boolean) => void;
 }
 
 const MONTH_LABELS: Record<string, string> = {
@@ -257,7 +262,15 @@ export const MonthlyIndividualBreakdownSection: React.FC<
   onEditCycle,
   onDeleteCycle,
   triggeringId,
+  liveRuns = [],
+  expandedLiveIds,
+  onToggleLiveExpand,
 }) => {
+  const liveRunByProvider = useMemo(
+    () => new Map(liveRuns.map((r) => [r.providerId, r])),
+    [liveRuns]
+  );
+
   const availableMonths = useMemo(() => {
     const set = new Set<string>([
       '2026-05',
@@ -709,6 +722,9 @@ export const MonthlyIndividualBreakdownSection: React.FC<
           const status: CycleStatus = cycle?.status ?? 'PENDING';
           const statusBadge = STATUS_BADGE[status];
           const catCfg = CATEGORY_CONFIG[provider.category];
+          const run = liveRunByProvider.get(provider.id);
+          const isRunActive = run?.state === 'queued' || run?.state === 'running';
+          const isExpanded = Boolean(expandedLiveIds?.[provider.id]);
           const shareOfMonthPct =
             monthTotals.totalCents > 0
               ? (effectiveAmountCents / monthTotals.totalCents) * 100
@@ -986,15 +1002,68 @@ export const MonthlyIndividualBreakdownSection: React.FC<
                     <button
                       type="button"
                       onClick={() => onTriggerProvider(provider)}
-                      disabled={triggeringId === provider.id}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 disabled:opacity-50 transition-colors cursor-pointer"
+                      disabled={triggeringId === provider.id || isRunActive}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
                     >
-                      <Play className="w-3 h-3" />
-                      {triggeringId === provider.id ? 'Executando...' : 'Capturar'}
+                      {run?.state === 'queued' ? (
+                        <>
+                          <progress
+                            className="cururu-spinner"
+                            aria-label="Na fila"
+                          />
+                          Na fila...
+                        </>
+                      ) : run?.state === 'running' ? (
+                        <>
+                          <progress
+                            className="cururu-spinner"
+                            aria-label="Rodando"
+                          />
+                          {`Rodando (${
+                            run.currentStep > 0 && run.totalSteps > 0
+                              ? `${run.currentStep}/${run.totalSteps}`
+                              : '...'
+                          })`}
+                        </>
+                      ) : triggeringId === provider.id ? (
+                        <>
+                          <progress
+                            className="cururu-spinner"
+                            aria-label="Executando"
+                          />
+                          Executando...
+                        </>
+                      ) : (
+                        <>
+                          <Play className="w-3 h-3" />
+                          Capturar
+                        </>
+                      )}
+                    </button>
+                  )}
+
+                  {run && onToggleLiveExpand && (
+                    <button
+                      type="button"
+                      onClick={() => onToggleLiveExpand(provider.id)}
+                      className="inline-flex items-center px-2.5 py-1.5 rounded-lg text-xs font-medium bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/30 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      {isRunActive ? 'Ver rodando' : 'Ver logs'}
                     </button>
                   )}
                 </div>
               </div>
+
+              {run && (isRunActive || isExpanded) && (
+                <div className="px-4 py-3 border-t border-slate-800/80 bg-slate-950/70">
+                  <LiveCapturePanel
+                    run={run}
+                    defaultOpen={isExpanded}
+                    onToggle={(open) => onToggleLiveExpand?.(provider.id, open)}
+                    compact
+                  />
+                </div>
+              )}
             </div>
           );
         })}

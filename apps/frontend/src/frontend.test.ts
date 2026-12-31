@@ -85,4 +85,46 @@ describe('Frontend Dashboard & Wizard State Integrity', () => {
     });
     expect(updatedProvider.success).toBe(true);
   });
+
+  it('validates LiveCaptureRunSchema and renders accessible LiveCapturePanel markup', async () => {
+    const { LiveCaptureRunSchema } = await import('@secretaria/shared');
+    const { createElement } = await import('react');
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { LiveCapturePanel } = await import('./components/LiveCapturePanel.js');
+
+    const parsed = LiveCaptureRunSchema.parse({
+      providerId: 'prov-luz',
+      providerName: 'Luz - EDP',
+      referenceMonth: '2026-12',
+      state: 'running',
+      currentStep: 4,
+      totalSteps: 16,
+      currentStepLabel: 'Preenchendo credenciais',
+      logId: 'log-1',
+      githubRunId: 52856,
+      githubRunUrl: 'https://github.com/lucasdlg5/SecretariaCururu/actions/runs/52856',
+      startedAt: '2026-12-30T19:02:00Z',
+      updatedAt: '2026-12-30T19:02:10Z',
+      logs: [
+        {
+          timestamp: '19:02:01',
+          step: '1/16',
+          message: 'Acessando portal EDP Online...',
+          level: 'success',
+        },
+      ],
+    });
+
+    const html = renderToStaticMarkup(
+      createElement(LiveCapturePanel, { run: parsed, defaultOpen: true })
+    );
+    expect(html).toContain('<details');
+    expect(html).toContain('<summary');
+    expect(html).toContain('cururu-spinner');
+    expect(html).toContain('role="log"');
+    expect(html).toContain('aria-live="polite"');
+    expect(html).toContain('Rodando • Passo 4/16');
+    expect(html).toContain('Acessando portal EDP Online...');
+    expect(html).not.toMatch(/<summary[^>]*>.*<h[1-6]\b/i);
+  });
 });

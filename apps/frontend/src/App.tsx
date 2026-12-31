@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   LayoutDashboard,
   ScrollText,
@@ -8,13 +8,16 @@ import {
   BarChart3,
   CalendarRange,
 } from 'lucide-react';
-import type {
-  BillCycleRow,
-  BillProviderRow,
-  ExecutionLogRow,
-  UpdateBillCycleInput,
-  UpdateExecutionLogInput,
-  UpdateProviderInput,
+import {
+  type BillCycleRow,
+  type BillProviderRow,
+  type ExecutionLogRow,
+  type LiveCaptureRun,
+  type LiveCaptureState,
+  type UpdateBillCycleInput,
+  type UpdateExecutionLogInput,
+  type UpdateProviderInput,
+  formatReferenceMonth,
 } from '@secretaria/shared';
 import {
   BACKEND_API_URL,
@@ -44,6 +47,18 @@ type DeleteTarget =
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+const STATIC_CYCLE_MONTHS: Array<{ value: string; label: string }> = [
+  { value: '2027-01', label: '2027-01 (Janeiro)' },
+  { value: '2026-12', label: '2026-12 (Dezembro)' },
+  { value: '2026-11', label: '2026-11 (Novembro)' },
+  { value: '2026-10', label: '2026-10 (Outubro)' },
+  { value: '2026-09', label: '2026-09 (Setembro - Drive)' },
+  { value: '2026-08', label: '2026-08 (Agosto - Drive)' },
+  { value: '2026-07', label: '2026-07 (Julho - Drive)' },
+  { value: '2026-06', label: '2026-06 (Junho - Drive)' },
+  { value: '2026-05', label: '2026-05 (Maio - Drive)' },
+];
+
 async function extractApiError(res: Response, fallback: string): Promise<string> {
   try {
     const body = (await res.json()) as {
@@ -61,13 +76,16 @@ async function extractApiError(res: Response, fallback: string): Promise<string>
 }
 
 export const App: React.FC = () => {
+  const currentMonth = useMemo(() => formatReferenceMonth(), []);
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
-  const [referenceMonth, setReferenceMonth] = useState('2026-11');
+  const [referenceMonth, setReferenceMonth] = useState<string>(currentMonth);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [providers, setProviders] = useState<BillProviderRow[]>([]);
   const [allCycles, setAllCycles] = useState<BillCycleRow[]>(DEMO_ALL_CYCLES);
   const [cycles, setCycles] = useState<BillCycleRow[]>([]);
   const [logs, setLogs] = useState<ExecutionLogRow[]>([]);
+  const [liveRuns, setLiveRuns] = useState<LiveCaptureRun[]>([]);
+  const [expandedLiveIds, setExpandedLiveIds] = useState<Record<string, boolean>>({});
   const [triggeringId, setTriggeringId] = useState<string | null>(null);
   const [bannerMessage, setBannerMessage] = useState<string | null>(null);
 
@@ -82,79 +100,236 @@ export const App: React.FC = () => {
   const [isMutating, setIsMutating] = useState<boolean>(false);
   const [modalError, setModalError] = useState<string | null>(null);
 
-  useEffect(() => {
-    let active = true;
-    setIsLoading(true);
+  const activeMonthRef = useRef<string>(referenceMonth);
+  activeMonthRef.current = referenceMonth;
 
-    fetch(
-      `${BACKEND_API_URL}/api/dashboard/state?reference_month=${encodeURIComponent(referenceMonth)}`
-    )
-      .then((res) => (res.ok ? res.json() : null))
-      .then(
-        (
-          data: {
-            providers?: BillProviderRow[];
-            cycles?: BillCycleRow[];
-            allCycles?: BillCycleRow[];
-            logs?: ExecutionLogRow[];
-          } | null
-        ) => {
-          if (!active) return;
-          if (data && Array.isArray(data.providers) && data.providers.length > 0) {
-            setProviders(data.providers);
-            setCycles(Array.isArray(data.cycles) ? data.cycles : []);
-            if (Array.isArray(data.allCycles) && data.allCycles.length > 0) {
-              // Merge historical Drive cycles (2026-05..2026-09) with live Supabase cycles
-              const liveKeys = new Set(
-                data.allCycles.map((c) => `${c.provider_id}_${c.reference_month}`)
-              );
-              const merged = [
-                ...data.allCycles,
-                ...DEMO_ALL_CYCLES.filter(
-                  (d) => !liveKeys.has(`${d.provider_id}_${d.reference_month}`)
-                ),
-              ];
-              setAllCycles(merged);
-            }
-            if (Array.isArray(data.logs)) {
-              setLogs(data.logs);
-            }
-          } else {
-            // Offline fallback: use real historical Contas Mensais dataset
-            setProviders(DEMO_PROVIDERS);
-            setCycles(
-              DEMO_ALL_CYCLES.filter((c) => c.reference_month === referenceMonth)
-            );
-            setLogs(DEMO_EXECUTION_LOGS);
-          }
-        }
-      )
-      .catch(() => {
-        if (!active) return;
-        setProviders(DEMO_PROVIDERS);
-        setCycles(
-          DEMO_ALL_CYCLES.filter((c) => c.reference_month === referenceMonth)
+  const isMountedRef = useRef<boolean>(true);
+  const prevRunStatesRef = useRef<Map<string, LiveCaptureState>>(new Map());
+  const pendingTimersRef = useRef<number[]>([]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      for (const timerId of pendingTimersRef.current) {
+        window.clearTimeout(timerId);
+      }
+      pendingTimersRef.current = [];
+    };
+  }, []);
+
+  const cycleMonthOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const opt of STATIC_CYCLE_MONTHS) {
+      map.set(opt.value, opt.value === currentMonth ? `${opt.label} - Atual` : opt.label);
+    }
+    if (!map.has(currentMonth)) {
+      map.set(currentMonth, `${currentMonth} (Atual)`);
+    }
+    if (!map.has(referenceMonth)) {
+      map.set(referenceMonth, referenceMonth);
+    }
+    return Array.from(map.entries())
+      .map(([value, label]) => ({ value, label }))
+      .sort((a, b) => b.value.localeCompare(a.value));
+  }, [currentMonth, referenceMonth]);
+
+  const fetchDashboardState = useCallback(
+    async (month: string, silent = false) => {
+      if (!silent) {
+        setIsLoading(true);
+      }
+
+      try {
+        const res = await fetch(
+          `${BACKEND_API_URL}/api/dashboard/state?reference_month=${encodeURIComponent(month)}`
         );
-        setLogs(DEMO_EXECUTION_LOGS);
-      })
-      .finally(() => {
-        if (active) {
+        const data = res.ok
+          ? ((await res.json()) as {
+              providers?: BillProviderRow[];
+              cycles?: BillCycleRow[];
+              allCycles?: BillCycleRow[];
+              logs?: ExecutionLogRow[];
+            } | null)
+          : null;
+
+        if (!isMountedRef.current || activeMonthRef.current !== month) return;
+
+        if (data && Array.isArray(data.providers) && data.providers.length > 0) {
+          setProviders(data.providers);
+          setCycles(Array.isArray(data.cycles) ? data.cycles : []);
+          if (Array.isArray(data.allCycles) && data.allCycles.length > 0) {
+            // Merge historical Drive cycles (2026-05..2026-09) with live Supabase cycles
+            const liveKeys = new Set(
+              data.allCycles.map((c) => `${c.provider_id}_${c.reference_month}`)
+            );
+            const merged = [
+              ...data.allCycles,
+              ...DEMO_ALL_CYCLES.filter(
+                (d) => !liveKeys.has(`${d.provider_id}_${d.reference_month}`)
+              ),
+            ];
+            setAllCycles(merged);
+          }
+          if (Array.isArray(data.logs)) {
+            setLogs(data.logs);
+          }
+        } else if (!silent) {
+          // Offline fallback: use real historical Contas Mensais dataset
+          setProviders(DEMO_PROVIDERS);
+          setCycles(
+            DEMO_ALL_CYCLES.filter((c) => c.reference_month === month)
+          );
+          setLogs(DEMO_EXECUTION_LOGS);
+        }
+      } catch {
+        if (!isMountedRef.current || activeMonthRef.current !== month) return;
+        if (!silent) {
+          setProviders(DEMO_PROVIDERS);
+          setCycles(
+            DEMO_ALL_CYCLES.filter((c) => c.reference_month === month)
+          );
+          setLogs(DEMO_EXECUTION_LOGS);
+        }
+      } finally {
+        if (!silent && isMountedRef.current && activeMonthRef.current === month) {
           setIsLoading(false);
         }
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    void fetchDashboardState(referenceMonth, false);
+  }, [referenceMonth, fetchDashboardState]);
+
+  const fetchLiveRuns = useCallback(async () => {
+    try {
+      const res = await fetch(`${BACKEND_API_URL}/api/workflows/live`);
+      if (!res.ok) return;
+
+      const raw = (await res.json()) as
+        | LiveCaptureRun[]
+        | { runs?: LiveCaptureRun[] };
+      const incomingRuns = Array.isArray(raw)
+        ? raw
+        : Array.isArray(raw?.runs)
+          ? raw.runs
+          : [];
+
+      if (!isMountedRef.current) return;
+
+      let shouldRefreshDashboard = false;
+
+      setLiveRuns((prev) => {
+        const merged = new Map<string, LiveCaptureRun>();
+        for (const existing of prev) {
+          merged.set(existing.providerId, existing);
+        }
+
+        for (const incoming of incomingRuns) {
+          const existing = merged.get(incoming.providerId);
+          if (
+            !existing ||
+            (existing.logId && incoming.logId && existing.logId === incoming.logId) ||
+            incoming.updatedAt >= existing.updatedAt ||
+            incoming.state === 'queued' ||
+            incoming.state === 'running'
+          ) {
+            merged.set(incoming.providerId, incoming);
+          }
+        }
+
+        const nextList = Array.from(merged.values());
+        for (const run of nextList) {
+          const prevState = prevRunStatesRef.current.get(run.providerId);
+          if (
+            (prevState === 'queued' || prevState === 'running') &&
+            (run.state === 'completed' || run.state === 'failed')
+          ) {
+            shouldRefreshDashboard = true;
+          }
+          prevRunStatesRef.current.set(run.providerId, run.state);
+        }
+
+        return nextList;
       });
 
-    return () => {
-      active = false;
-    };
-  }, [referenceMonth]);
+      if (shouldRefreshDashboard) {
+        void fetchDashboardState(activeMonthRef.current, true);
+      }
+    } catch {
+      // Ignore transient network failures while polling live status
+    }
+  }, [fetchDashboardState]);
+
+  useEffect(() => {
+    void fetchLiveRuns();
+  }, [fetchLiveRuns]);
+
+  const hasActiveLiveRuns = liveRuns.some(
+    (r) => r.state === 'queued' || r.state === 'running'
+  );
+
+  useEffect(() => {
+    if (!hasActiveLiveRuns) return;
+    const intervalId = window.setInterval(() => {
+      void fetchLiveRuns();
+    }, 3000);
+    return () => window.clearInterval(intervalId);
+  }, [hasActiveLiveRuns, fetchLiveRuns]);
+
+  const handleToggleLiveExpand = useCallback(
+    (providerId: string, open?: boolean) => {
+      setExpandedLiveIds((prev) => ({
+        ...prev,
+        [providerId]: open !== undefined ? open : !prev[providerId],
+      }));
+    },
+    []
+  );
 
   const handleTriggerProvider = async (provider?: BillProviderRow) => {
     const targetId = provider?.id ?? 'ALL';
+    const targetName = provider?.name ?? 'Todas as contas ativas';
+    const nowIso = new Date().toISOString();
+
     setTriggeringId(targetId);
     setBannerMessage(null);
 
+    const optimisticRun: LiveCaptureRun = {
+      providerId: targetId,
+      providerName: targetName,
+      referenceMonth,
+      state: 'queued',
+      currentStep: 0,
+      totalSteps: 0,
+      currentStepLabel: 'Enviando disparo ao GitHub Actions...',
+      logId: null,
+      githubRunId: null,
+      githubRunUrl: null,
+      startedAt: nowIso,
+      updatedAt: nowIso,
+      logs: [
+        {
+          timestamp: nowIso,
+          step: 'DISPATCH',
+          message: `Solicitando captura para ${targetName} (${referenceMonth})...`,
+          level: 'info',
+        },
+      ],
+    };
+
+    prevRunStatesRef.current.set(targetId, 'queued');
+    setLiveRuns((prev) => [
+      optimisticRun,
+      ...prev.filter((r) => r.providerId !== targetId),
+    ]);
+    setExpandedLiveIds((prev) => ({ ...prev, [targetId]: true }));
+
     try {
-      await fetch(`${BACKEND_API_URL}/api/workflows/trigger`, {
+      const res = await fetch(`${BACKEND_API_URL}/api/workflows/trigger`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -162,29 +337,115 @@ export const App: React.FC = () => {
           provider_name: provider?.name,
           reference_month: referenceMonth,
         }),
-      }).catch(() => undefined);
+      });
 
-      const newLog: ExecutionLogRow = {
-        id: `log-${Date.now()}`,
-        cycle_id: null,
-        provider_id: provider?.id ?? providers[0].id,
-        started_at: new Date().toISOString(),
-        finished_at: new Date().toISOString(),
-        status: 'SUCCESS',
-        step_reached: 'GITHUB_ACTIONS_DISPATCH',
-        sanitized_message: `Workflow workflow_dispatch acionado para ${
-          provider?.name ?? 'Todas as contas ativas'
-        } (${referenceMonth}).`,
-        error_code: null,
-        created_at: new Date().toISOString(),
-      };
+      const body = (await res.json().catch(() => null)) as {
+        logId?: string | null;
+        runState?: LiveCaptureState;
+        error?: string;
+        message?: string;
+      } | null;
 
-      setLogs((prev) => [newLog, ...prev]);
-      setBannerMessage(
-        `🚀 Disparo enviado ao GitHub Actions para ${
-          provider?.name ?? 'Todas as contas ativas'
-        } (${referenceMonth})!`
+      if (!res.ok) {
+        const failIso = new Date().toISOString();
+        const errorText =
+          body?.error ??
+          `Não foi possível acionar o GitHub Actions (HTTP ${res.status}).`;
+
+        prevRunStatesRef.current.set(targetId, 'failed');
+        setLiveRuns((prev) =>
+          prev.map((run) =>
+            run.providerId === targetId
+              ? {
+                  ...run,
+                  state: 'failed',
+                  currentStepLabel: 'Falha ao disparar workflow',
+                  updatedAt: failIso,
+                  logs: [
+                    ...run.logs,
+                    {
+                      timestamp: failIso,
+                      step: 'DISPATCH_ERROR',
+                      message: errorText,
+                      level: 'error',
+                    },
+                  ],
+                }
+              : run
+          )
+        );
+        setBannerMessage(`❌ ${errorText}`);
+        return;
+      }
+
+      const confirmedIso = new Date().toISOString();
+      const nextState: LiveCaptureState = body?.runState ?? 'queued';
+      prevRunStatesRef.current.set(targetId, nextState);
+
+      setLiveRuns((prev) =>
+        prev.map((run) =>
+          run.providerId === targetId
+            ? {
+                ...run,
+                logId: body?.logId ?? run.logId,
+                state: nextState,
+                currentStepLabel:
+                  nextState === 'running'
+                    ? 'Workflow em execução no GitHub Actions...'
+                    : 'Na fila do GitHub Actions...',
+                updatedAt: confirmedIso,
+                logs: [
+                  ...run.logs,
+                  {
+                    timestamp: confirmedIso,
+                    step: 'GITHUB_ACTIONS_DISPATCH',
+                    message: `Workflow workflow_dispatch enviado para ${targetName} (${referenceMonth}).`,
+                    level: 'success',
+                  },
+                ],
+              }
+            : run
+        )
       );
+
+      setBannerMessage(
+        `🚀 Disparo enviado ao GitHub Actions para ${targetName} (${referenceMonth})! Acompanhe o progresso ao vivo abaixo.`
+      );
+
+      const timerId = window.setTimeout(() => {
+        void fetchLiveRuns();
+      }, 1000);
+      pendingTimersRef.current.push(timerId);
+    } catch (err) {
+      const failIso = new Date().toISOString();
+      const errorText =
+        err instanceof Error
+          ? `Falha de comunicação ao disparar captura: ${err.message}`
+          : 'Falha de comunicação ao acionar o GitHub Actions.';
+
+      prevRunStatesRef.current.set(targetId, 'failed');
+      setLiveRuns((prev) =>
+        prev.map((run) =>
+          run.providerId === targetId
+            ? {
+                ...run,
+                state: 'failed',
+                currentStepLabel: 'Erro de conexão com o backend',
+                updatedAt: failIso,
+                logs: [
+                  ...run.logs,
+                  {
+                    timestamp: failIso,
+                    step: 'NETWORK_ERROR',
+                    message: errorText,
+                    level: 'error',
+                  },
+                ],
+              }
+            : run
+        )
+      );
+      setBannerMessage(`❌ ${errorText}`);
     } finally {
       setTriggeringId(null);
     }
@@ -473,6 +734,10 @@ export const App: React.FC = () => {
     }
   };
 
+  const activeLiveRuns = liveRuns.filter(
+    (r) => r.state === 'queued' || r.state === 'running'
+  );
+
   return (
     <div className="min-h-screen flex flex-col bg-slate-950 text-slate-100">
       {/* Top Navbar */}
@@ -508,30 +773,15 @@ export const App: React.FC = () => {
                 onChange={(e) => setReferenceMonth(e.target.value)}
                 className="bg-transparent font-semibold text-white focus:outline-none"
               >
-                <option value="2026-12" className="bg-slate-900">
-                  2026-12 (Dezembro)
-                </option>
-                <option value="2026-11" className="bg-slate-900">
-                  2026-11 (Novembro - Atual)
-                </option>
-                <option value="2026-10" className="bg-slate-900">
-                  2026-10 (Outubro)
-                </option>
-                <option value="2026-09" className="bg-slate-900">
-                  2026-09 (Setembro - Drive)
-                </option>
-                <option value="2026-08" className="bg-slate-900">
-                  2026-08 (Agosto - Drive)
-                </option>
-                <option value="2026-07" className="bg-slate-900">
-                  2026-07 (Julho - Drive)
-                </option>
-                <option value="2026-06" className="bg-slate-900">
-                  2026-06 (Junho - Drive)
-                </option>
-                <option value="2026-05" className="bg-slate-900">
-                  2026-05 (Maio - Drive)
-                </option>
+                {cycleMonthOptions.map((opt) => (
+                  <option
+                    key={opt.value}
+                    value={opt.value}
+                    className="bg-slate-900"
+                  >
+                    {opt.label}
+                  </option>
+                ))}
               </select>
             </div>
 
@@ -611,6 +861,59 @@ export const App: React.FC = () => {
         </div>
       </header>
 
+      {/* Global Live Capture Status Banner */}
+      {activeLiveRuns.length > 0 && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="max-w-7xl w-full mx-auto px-6 pt-4"
+        >
+          <div className="rounded-xl border border-sky-500/35 bg-sky-950/35 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <progress
+                className="cururu-spinner"
+                aria-label="Captura ao vivo em andamento"
+              />
+              <span className="font-semibold text-sky-200 whitespace-nowrap">
+                {activeLiveRuns.length === 1
+                  ? '1 captura em andamento:'
+                  : `${activeLiveRuns.length} capturas em andamento:`}
+              </span>
+              <span className="text-slate-200 truncate">
+                {activeLiveRuns
+                  .map((r) => {
+                    const stepInfo =
+                      r.state === 'queued'
+                        ? 'Na fila...'
+                        : r.currentStep > 0 && r.totalSteps > 0
+                          ? `Passo ${r.currentStep}/${r.totalSteps}`
+                          : 'Rodando...';
+                    return `${r.providerName} (${stepInfo})`;
+                  })
+                  .join(' • ')}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                const first = activeLiveRuns[0];
+                if (first) {
+                  setExpandedLiveIds((prev) => ({
+                    ...prev,
+                    [first.providerId]: true,
+                  }));
+                }
+                setActiveTab('audit');
+              }}
+              className="px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-200 border border-sky-500/40 font-semibold whitespace-nowrap cursor-pointer transition-colors"
+            >
+              Ver rodando
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Content */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-6 py-6 space-y-5">
         {bannerMessage && (
@@ -652,6 +955,9 @@ export const App: React.FC = () => {
                 onEditProvider={openEditProvider}
                 onDeleteProvider={openDeleteProvider}
                 triggeringId={triggeringId}
+                liveRuns={liveRuns}
+                expandedLiveIds={expandedLiveIds}
+                onToggleLiveExpand={handleToggleLiveExpand}
               />
             )}
 
@@ -678,6 +984,9 @@ export const App: React.FC = () => {
                 onEditCycle={openEditCycle}
                 onDeleteCycle={openDeleteCycle}
                 triggeringId={triggeringId}
+                liveRuns={liveRuns}
+                expandedLiveIds={expandedLiveIds}
+                onToggleLiveExpand={handleToggleLiveExpand}
               />
             )}
 
@@ -691,6 +1000,9 @@ export const App: React.FC = () => {
                 onEditLog={openEditLog}
                 onDeleteLog={openDeleteLog}
                 isTriggering={triggeringId !== null}
+                liveRuns={liveRuns}
+                expandedLiveIds={expandedLiveIds}
+                onToggleLiveExpand={handleToggleLiveExpand}
               />
             )}
 

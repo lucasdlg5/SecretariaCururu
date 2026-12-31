@@ -6,6 +6,8 @@ import {
   BUCKET_RECONCILE_INTERVAL_MS,
   GoogleDriveService,
 } from './services/drive.js';
+import { DriveWatcherService } from './services/drive-watcher.js';
+import { CururuAgentService } from './services/cururu-agent.js';
 import { GitHubActionsTriggerService } from './services/github-trigger.js';
 import { createTelegramBot } from './bot/telegram.js';
 import { buildFastifyServer } from './server.js';
@@ -19,12 +21,16 @@ async function start(): Promise<void> {
   const supabase = createServiceSupabaseClient();
   const githubTrigger = new GitHubActionsTriggerService();
   const driveService = new GoogleDriveService({ supabaseClient: supabase });
+  const driveWatcher = new DriveWatcherService({ driveService, supabase });
+  const cururuAgent = new CururuAgentService();
 
   let telegramBot;
   if (process.env.TELEGRAM_BOT_TOKEN) {
     telegramBot = createTelegramBot({
       supabase,
       driveService,
+      driveWatcher,
+      cururuAgent,
       githubTrigger,
     });
   } else {
@@ -37,6 +43,8 @@ async function start(): Promise<void> {
     supabase,
     githubTrigger,
     driveService,
+    driveWatcher,
+    cururuAgent,
     telegramBot,
   });
 
@@ -79,6 +87,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
 
 export * from './server.js';
 export * from './services/drive.js';
+export * from './services/drive-watcher.js';
+export * from './services/house-analyzer.js';
+export * from './services/cururu-agent.js';
 export * from './services/receipt-parser.js';
 export * from './services/reconciliation.js';
 export * from './services/github-trigger.js';

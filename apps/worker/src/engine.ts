@@ -30,6 +30,15 @@ export class InvoiceNotFoundYetError extends Error {
   }
 }
 
+export interface WorkflowStepProgressEvent {
+  stepIndex: number;
+  totalSteps: number;
+  stepKey: string;
+  description: string;
+  status: 'started' | 'completed' | 'failed';
+  error?: string;
+}
+
 export interface WorkflowExecutionContext {
   page: Page;
   cycleId: string;
@@ -48,6 +57,7 @@ export interface WorkflowExecutionContext {
     portalUrl: string | null;
     reason: string;
   }) => Promise<void>;
+  onStepProgress?: (evt: WorkflowStepProgressEvent) => Promise<void> | void;
   captchaPollIntervalMs?: number;
   captchaTimeoutMs?: number;
 }
@@ -92,6 +102,72 @@ async function resolveResilientLocator(
   }
 }
 
+const OVERLAY_DISMISS_SELECTORS = [
+  'button:has-text("Agora não")',
+  'a:has-text("Mais tarde")',
+  '.modal.show button.close',
+  'button[aria-label="Fechar"]',
+] as const;
+
+const POINTER_INTERCEPT_REGEX =
+  /intercepts pointer events|modal-backdrop|modal.*show/i;
+
+async function emitStepProgress(
+  ctx: WorkflowExecutionContext,
+  evt: WorkflowStepProgressEvent
+): Promise<void> {
+  if (!ctx.onStepProgress) return;
+  try {
+    await ctx.onStepProgress(evt);
+  } catch (progressErr) {
+    logger.warn(
+      {
+        provider: ctx.providerName,
+        step: evt.stepKey,
+        err: sanitizeLogText(
+          progressErr instanceof Error ? progressErr.message : String(progressErr),
+          Object.values(ctx.decryptedSecrets)
+        ),
+      },
+      'Falha não-fatal ao emitir progresso de passo do workflow.'
+    );
+  }
+}
+
+async function clickWithModalRetry(
+  page: Page,
+  targetLocator: ReturnType<Page['locator']>,
+  timeoutMs: number
+): Promise<void> {
+  try {
+    await targetLocator.click({ timeout: timeoutMs });
+    return;
+  } catch (clickErr) {
+    const message = clickErr instanceof Error ? clickErr.message : String(clickErr);
+    if (!POINTER_INTERCEPT_REGEX.test(message)) {
+      throw clickErr;
+    }
+
+    if (typeof page.locator === 'function') {
+      for (const dismissSel of OVERLAY_DISMISS_SELECTORS) {
+        try {
+          const dismissBtn = page.locator(dismissSel).first();
+          const visible = await dismissBtn
+            .isVisible({ timeout: 2000 })
+            .catch(() => false);
+          if (visible) {
+            await dismissBtn.click({ timeout: 2000 }).catch(() => undefined);
+          }
+        } catch {
+          // Ignore individual dismiss selector failures
+        }
+      }
+    }
+
+    await targetLocator.click({ timeout: timeoutMs });
+  }
+}
+
 /**
  * Generic Declarative Playwright Workflow Interpreter.
  * Executes JSONB `workflow_steps` validated via Zod without any hardcoded provider logic.
@@ -110,6 +186,7 @@ export async function executeDeclarativeWorkflow(
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
     lastStepReached = `STEP_${i + 1}_${step.action}`;
+    const stepDescription = step.description ?? step.action;
 
     logger.info(
       {
@@ -119,6 +196,14 @@ export async function executeDeclarativeWorkflow(
       },
       'Executando passo declarativo do workflow'
     );
+
+    await emitStepProgress(ctx, {
+      stepIndex: i + 1,
+      totalSteps: steps.length,
+      stepKey: lastStepReached,
+      description: stepDescription,
+      status: 'started',
+    });
 
     try {
       switch (step.action) {
@@ -161,17 +246,18 @@ export async function executeDeclarativeWorkflow(
             .isVisible({ timeout: 3000 })
             .catch(() => false);
 
+          const clickTimeout = step.timeoutMs ?? 10000;
           if (isLocatorVisible) {
-            await locator.click({ timeout: step.timeoutMs ?? 10000 });
+            await clickWithModalRetry(ctx.page, locator, clickTimeout);
           } else if (step.textFallback) {
             const resolvedText = interpolateSecrets(
               step.textFallback,
               ctx.decryptedSecrets
             );
             const fallbackLocator = ctx.page.getByText(resolvedText).first();
-            await fallbackLocator.click({ timeout: step.timeoutMs ?? 10000 });
+            await clickWithModalRetry(ctx.page, fallbackLocator, clickTimeout);
           } else {
-            await locator.click({ timeout: step.timeoutMs ?? 10000 });
+            await clickWithModalRetry(ctx.page, locator, clickTimeout);
           }
           break;
         }
@@ -423,7 +509,27 @@ export async function executeDeclarativeWorkflow(
           break;
         }
       }
+
+      await emitStepProgress(ctx, {
+        stepIndex: i + 1,
+        totalSteps: steps.length,
+        stepKey: lastStepReached,
+        description: stepDescription,
+        status: 'completed',
+      });
     } catch (err) {
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const sanitizedMsg = sanitizeLogText(rawMessage, secretValues);
+
+      await emitStepProgress(ctx, {
+        stepIndex: i + 1,
+        totalSteps: steps.length,
+        stepKey: lastStepReached,
+        description: stepDescription,
+        status: 'failed',
+        error: sanitizedMsg,
+      });
+
       if (
         err instanceof CaptchaManualRequiredError ||
         err instanceof InvoiceNotFoundYetError
@@ -431,8 +537,6 @@ export async function executeDeclarativeWorkflow(
         throw err;
       }
 
-      const rawMessage = err instanceof Error ? err.message : String(err);
-      const sanitizedMsg = sanitizeLogText(rawMessage, secretValues);
       const wrapped = new Error(`[${lastStepReached}] ${sanitizedMsg}`);
       (wrapped as Error & { stepReached?: string }).stepReached = lastStepReached;
       throw wrapped;

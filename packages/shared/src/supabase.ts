@@ -437,3 +437,55 @@ export function predictDueDateFromHistory(params: {
     explanation,
   };
 }
+
+// ============================================================================
+// Optional BI Cycle Columns Fallback Helpers (Zero-Blocking Schema Compat)
+// ============================================================================
+export const OPTIONAL_BI_CYCLE_COLUMNS = [
+  'consumption_value',
+  'consumption_unit',
+  'unit_tariff_brl',
+  'tax_amount_cents',
+  'tariff_flag',
+  'billing_days',
+  'predicted_due_date',
+  'bi_metadata',
+] as const;
+
+const OPTIONAL_BI_CYCLE_COLUMNS_SET = new Set<string>(OPTIONAL_BI_CYCLE_COLUMNS);
+
+/**
+ * Returns a shallow copy of a `bill_cycles` write payload without optional BI columns
+ * introduced in migration `0003_historical_contas_mensais_and_bi.sql`.
+ */
+export function stripOptionalBiCycleFields<T extends Record<string, unknown>>(
+  payload: T
+): Partial<T> {
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(payload)) {
+    if (!OPTIONAL_BI_CYCLE_COLUMNS_SET.has(key)) {
+      cleaned[key] = value;
+    }
+  }
+  return cleaned as Partial<T>;
+}
+
+/**
+ * Detects Postgres / PostgREST errors indicating a missing column in the remote schema cache
+ * so writers can safely retry without optional BI columns.
+ */
+export function isMissingColumnError(
+  err: { message?: string | null; code?: string | null } | null | undefined
+): boolean {
+  if (!err) return false;
+  const code = (err.code ?? '').toUpperCase();
+  if (code === 'PGRST204' || code === '42703') {
+    return true;
+  }
+  const message = (err.message ?? '').toLowerCase();
+  return (
+    (message.includes('column') && message.includes('does not exist')) ||
+    (message.includes('could not find') && message.includes('schema cache')) ||
+    message.includes('schema cache')
+  );
+}

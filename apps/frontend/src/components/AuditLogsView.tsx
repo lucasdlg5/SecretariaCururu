@@ -10,7 +10,12 @@ import {
   Pencil,
   Trash2,
 } from 'lucide-react';
-import type { BillProviderRow, ExecutionLogRow } from '@secretaria/shared';
+import type {
+  BillProviderRow,
+  ExecutionLogRow,
+  LiveCaptureRun,
+} from '@secretaria/shared';
+import { LiveCapturePanel } from './LiveCapturePanel.js';
 
 interface AuditLogsViewProps {
   logs: ExecutionLogRow[];
@@ -21,6 +26,20 @@ interface AuditLogsViewProps {
   onEditLog?: (log: ExecutionLogRow) => void;
   onDeleteLog?: (log: ExecutionLogRow) => void;
   isTriggering: boolean;
+  liveRuns?: LiveCaptureRun[];
+  expandedLiveIds?: Record<string, boolean>;
+  onToggleLiveExpand?: (providerId: string, open?: boolean) => void;
+}
+
+function getRunButtonLabel(run: LiveCaptureRun | undefined, fallback: string): string {
+  if (!run) return fallback;
+  if (run.state === 'queued') return 'Na fila...';
+  if (run.state === 'running') {
+    return run.currentStep > 0 && run.totalSteps > 0
+      ? `Rodando (${run.currentStep}/${run.totalSteps})`
+      : 'Rodando...';
+  }
+  return fallback;
 }
 
 export const AuditLogsView: React.FC<AuditLogsViewProps> = ({
@@ -32,8 +51,21 @@ export const AuditLogsView: React.FC<AuditLogsViewProps> = ({
   onEditLog,
   onDeleteLog,
   isTriggering,
+  liveRuns = [],
+  expandedLiveIds,
+  onToggleLiveExpand,
 }) => {
   const providerById = new Map(providers.map((p) => [p.id, p]));
+  const liveRunByProvider = new Map(liveRuns.map((r) => [r.providerId, r]));
+  const allRun = liveRunByProvider.get('ALL');
+  const isAllRunActive = allRun?.state === 'queued' || allRun?.state === 'running';
+
+  const sortedLiveRuns = [...liveRuns].sort((a, b) => {
+    const aActive = a.state === 'queued' || a.state === 'running' ? 0 : 1;
+    const bActive = b.state === 'queued' || b.state === 'running' ? 0 : 1;
+    if (aActive !== bActive) return aActive - bActive;
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
 
   return (
     <div className="space-y-6">
@@ -75,22 +107,69 @@ export const AuditLogsView: React.FC<AuditLogsViewProps> = ({
           <button
             type="button"
             onClick={onTriggerAll}
-            disabled={isTriggering}
+            disabled={isTriggering || isAllRunActive}
             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors cursor-pointer"
           >
-            <Play className="w-4 h-4" />
-            {isTriggering
-              ? 'Acionando GitHub Actions...'
-              : 'Executar Todas as Contas Agora (GitHub Actions)'}
+            {isAllRunActive || isTriggering ? (
+              <progress
+                className="cururu-spinner"
+                aria-label="Execução no GitHub Actions em andamento"
+              />
+            ) : (
+              <Play className="w-4 h-4" />
+            )}
+            {isAllRunActive
+              ? getRunButtonLabel(allRun, 'Rodando...')
+              : isTriggering
+                ? 'Acionando GitHub Actions...'
+                : 'Executar Todas as Contas Agora (GitHub Actions)'}
           </button>
         </div>
       </div>
+
+      {/* Live Runs Section */}
+      {sortedLiveRuns.length > 0 && (
+        <section
+          aria-label="Execuções ao vivo no GitHub Actions"
+          className="rounded-xl border border-slate-800 bg-slate-900/70 p-5 space-y-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-white">
+              Execuções ao Vivo & Recentes ({sortedLiveRuns.length})
+            </h3>
+            <span className="text-[11px] text-slate-400">
+              Atualização automática enquanto houver captura ativa
+            </span>
+          </div>
+          <div className="space-y-2.5">
+            {sortedLiveRuns.map((run) => {
+              const isRunActive = run.state === 'queued' || run.state === 'running';
+              const isExpanded =
+                expandedLiveIds?.[run.providerId] !== undefined
+                  ? Boolean(expandedLiveIds[run.providerId])
+                  : isRunActive;
+
+              return (
+                <LiveCapturePanel
+                  key={`${run.providerId}-${run.logId ?? run.startedAt}`}
+                  run={run}
+                  defaultOpen={isExpanded}
+                  onToggle={(open) => onToggleLiveExpand?.(run.providerId, open)}
+                />
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Logs List */}
       <div className="rounded-xl border border-slate-800 bg-slate-900/60 overflow-hidden">
         <div className="divide-y divide-slate-800">
           {logs.map((log) => {
             const provider = providerById.get(log.provider_id);
+            const providerRun = provider ? liveRunByProvider.get(provider.id) : undefined;
+            const isProviderRunActive =
+              providerRun?.state === 'queued' || providerRun?.state === 'running';
             const isSuccess =
               log.status === 'SUCCESS' || log.status === 'DRIVE_SYNC_SUCCESS';
             const isNotFound = log.status === 'NOT_FOUND_YET';
@@ -178,11 +257,20 @@ export const AuditLogsView: React.FC<AuditLogsViewProps> = ({
                     <button
                       type="button"
                       onClick={() => onTriggerProvider(provider)}
-                      disabled={isTriggering}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
+                      disabled={isTriggering || isProviderRunActive}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
                     >
-                      <Play className="w-3.5 h-3.5 text-emerald-400" />
-                      Reexecutar Conta
+                      {isProviderRunActive ? (
+                        <progress
+                          className="cururu-spinner"
+                          aria-label={
+                            providerRun?.state === 'queued' ? 'Na fila' : 'Rodando'
+                          }
+                        />
+                      ) : (
+                        <Play className="w-3.5 h-3.5 text-emerald-400" />
+                      )}
+                      {getRunButtonLabel(providerRun, 'Reexecutar Conta')}
                     </button>
                   )}
                 </div>
