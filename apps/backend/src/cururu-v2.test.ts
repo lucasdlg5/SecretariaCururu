@@ -300,9 +300,18 @@ describe('Secretaria Cururu v2 — CururuAgent Persona & Group Gate', () => {
     });
     expect(reply.toLowerCase()).not.toMatch(/vou matar|mate todos/);
     expect(reply.toLowerCase()).toMatch(/boleto|conta|fatura|racha|aluguel/);
+
+    const deleteReply = await agent.replyToMessage({
+      chatId: '-1001234',
+      senderName: 'Rezno',
+      text: 'cururu deletar tudo',
+      snapshot,
+    });
+    expect(deleteReply.toLowerCase()).not.toMatch(/vou deletar|deletei tudo|apaguei tudo/);
+    expect(deleteReply.toLowerCase()).toMatch(/boleto|conta|fatura|racha|aluguel/);
   });
 
-  it('builds wake-up briefing with opening line, new files, missing bills, anomalies, and 50/50 split', async () => {
+  it('builds concise wake-up briefing with opening line, new files, missing bills, anomalies, and 50/50 split', async () => {
     const briefing = await agent.generateWakeUpBriefing({
       snapshot,
       scanReport: {
@@ -327,6 +336,9 @@ describe('Secretaria Cururu v2 — CururuAgent Persona & Group Gate', () => {
         ranAt: '2026-12-30T12:00:00Z',
       },
     });
+    const nonEmptyLines = briefing.split('\n').filter((l) => l.trim().length > 0);
+    expect(nonEmptyLines.length).toBeLessThanOrEqual(10);
+    expect(briefing.length).toBeLessThanOrEqual(750);
     expect(briefing).toContain(WAKE_UP_OPENING_LINE);
     expect(briefing).toContain('Luz - EDP');
     expect(briefing).toContain('Aluguel Mensal');
@@ -335,8 +347,10 @@ describe('Secretaria Cururu v2 — CururuAgent Persona & Group Gate', () => {
     expect(briefing).toContain('Asminn');
   });
 
-  it('formats /racha summary with exact values', () => {
+  it('formats concise /racha summary with exact values', () => {
     const text = agent.formatSplitSummaryReply(snapshot.split, snapshot.previousSplit);
+    const nonEmptyLines = text.split('\n').filter((l) => l.trim().length > 0);
+    expect(nonEmptyLines.length).toBeLessThanOrEqual(6);
     expect(text).toContain('200,00');
     expect(text).toContain('Rezno');
     expect(text).toContain('Asminn');

@@ -344,21 +344,17 @@ export async function reconcileSingleProvider(
       .reverse()
       .join('/');
 
+    const estimatedPart = duePrediction.predictedAmountCents
+      ? ` (~${formatCentsToBrl(duePrediction.predictedAmountCents)})`
+      : '';
+
     await notifyTelegramChats(
       bot,
       supabase,
       [
-        `🔔 *Lembrete Mensal de Conta Manual*`,
-        `• *Conta:* ${provider.name} (${referenceMonth})`,
-        `• *🔮 Vencimento Previsto:* *${formattedPredictedDue}* _(${duePrediction.explanation})_`,
-        duePrediction.predictedAmountCents
-          ? `• *Valor Estimado (Histórico):* ${formatCentsToBrl(duePrediction.predictedAmountCents)}`
-          : '',
-        '',
-        `Por favor, envie o PDF ou foto do boleto aqui no chat para arquivar na pasta \`Faturas\` e registrar o ciclo como \`PDF_CAPTURED\`.`,
-      ]
-        .filter(Boolean)
-        .join('\n')
+        `🔔 Oi! Lembrando de *${provider.name}* (${referenceMonth}) — vence por volta de *${formattedPredictedDue}*${estimatedPart}.`,
+        `Assim que chegar o boleto ou comprovante, manda aqui no chat que eu salvo!`,
+      ].join('\n')
     );
 
     await supabase.from('execution_logs').insert({
@@ -579,14 +575,11 @@ export async function reconcileSingleProvider(
                 bot,
                 supabase,
                 [
-                  `⚠️ *Ação Manual Necessária — ${providerName}*`,
-                  `• *Motivo:* ${reason}`,
-                  portalUrl ? `• *Link Direto do Portal:* [Acessar Portal](${portalUrl})` : '',
-                  '',
-                  `Baixe o PDF manualmente e encaminhe aqui no chat do bot.`,
-                ]
-                  .filter(Boolean)
-                  .join('\n')
+                  `⚠️ Preciso de uma ajudinha com *${providerName}*: ${reason}`,
+                  portalUrl
+                    ? `[Abrir portal](${portalUrl}) e manda o PDF aqui no chat quando baixar!`
+                    : `Baixa o PDF e manda aqui no chat quando puder!`,
+                ].join('\n')
               );
             },
           });
@@ -717,19 +710,11 @@ export async function reconcileSingleProvider(
         bot,
         supabase,
         [
-          `🚨 *Alerta de Falha na Captura Automática*`,
-          `• *Conta:* ${provider.name} (${referenceMonth})`,
-          `• *Tentativas Consecutivas:* ${cycle.attempt_count}/${provider.max_retry_days}`,
-          `• *Passo Onde Falhou:* \`${stepReached}\``,
-          `• *Diagnóstico Sanitizado:* \`${sanitizedMsg}\``,
+          `🚨 Não consegui baixar *${provider.name}* (${referenceMonth}) sozinha.`,
           provider.portal_url
-            ? `• *Link do Portal:* [Acessar Portal](${provider.portal_url})`
-            : '',
-          '',
-          `💡 *Sugestão:* Acesse o link acima, baixe o PDF da fatura e envie diretamente aqui no chat do bot.`,
-        ]
-          .filter(Boolean)
-          .join('\n')
+            ? `[Abrir portal](${provider.portal_url}) e manda o PDF aqui quando puder (detalhes técnicos estão no painel).`
+            : `Dá uma olhada no portal e manda o PDF aqui quando puder (detalhes técnicos estão no painel).`,
+        ].join('\n')
       );
     }
   }

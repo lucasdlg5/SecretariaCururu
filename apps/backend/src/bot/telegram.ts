@@ -331,25 +331,26 @@ export function buildReconciliationKeyboard(
   activeKind: 'FATURA' | 'COMPROVANTE'
 ): InlineKeyboard {
   const keyboard = new InlineKeyboard();
-  const actionLabel =
-    activeKind === 'FATURA' ? '📄 Salvar Fatura' : '🧾 Conciliar Pago';
+  const icon = activeKind === 'FATURA' ? '📄' : '🧾';
 
   options.forEach((opt, idx) => {
+    const [year, month] = opt.referenceMonth.split('-');
+    const shortMonth = year && month ? `${month}/${year.slice(2)}` : opt.referenceMonth;
     const amountSuffix =
-      opt.amountCents !== null ? ` - ${formatCentsToBrl(opt.amountCents)}` : '';
-    const paidSuffix = opt.status === 'PAID_RECONCILED' ? ' [Já pago]' : '';
+      opt.amountCents !== null ? ` • ${formatCentsToBrl(opt.amountCents)}` : '';
+    const paidSuffix = opt.status === 'PAID_RECONCILED' ? ' (pago)' : '';
     keyboard
       .text(
-        `${actionLabel}: ${opt.providerName} (${opt.referenceMonth}${amountSuffix})${paidSuffix}`,
+        `${icon} ${opt.providerName} (${shortMonth})${amountSuffix}${paidSuffix}`,
         `rc:${cacheId}:${idx}`
       )
       .row();
   });
 
   const toggleTargetLabel =
-    activeKind === 'FATURA' ? '🧾 Conciliar Pago' : '📄 Salvar Fatura';
+    activeKind === 'FATURA' ? 'Trocar p/ Comprovante' : 'Trocar p/ Fatura';
   keyboard
-    .text(`🔄 Trocar para: ${toggleTargetLabel}`, `rc:${cacheId}:t`)
+    .text(`🔄 ${toggleTargetLabel}`, `rc:${cacheId}:t`)
     .row();
   keyboard.text('❌ Cancelar', `rc:${cacheId}:x`);
 
@@ -696,15 +697,11 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
       !isGroupChat &&
       !ctx.myChatMember
     ) {
-      const dashboardUrl = process.env.DASHBOARD_URL ?? DEFAULT_DASHBOARD_URL;
-      const shortGreeting = [
-        'Oi! Voltei da minha sonequinha por aqui 👀',
-        'Pode me mandar fotos ou PDFs de contas/comprovantes, ou perguntar com /status, /racha, /pendentes ou /acordar!',
-        `Painel Web & BI: ${dashboardUrl}`,
-      ].join('\n');
-      await ctx.reply(shortGreeting).catch((err) => {
-        logger.warn({ err }, 'Falha ao enviar saudação curta no privado');
-      });
+      await ctx
+        .reply('Oi! Tô por aqui 👀 Pode mandar conta, comprovante ou pedir o /racha.')
+        .catch((err) => {
+          logger.warn({ err }, 'Falha ao enviar saudação curta no privado');
+        });
     }
 
     await next();
@@ -729,7 +726,7 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
       if (oldStatus === 'left' || oldStatus === 'kicked') {
         await ctx
           .reply(
-            'Oi, gente! Sou a Secretaria Cururu, pronta pra ajudar a cuidar das contas da casa e do racha 50/50 👀\nUse /acordar pra eu conferir tudo, /racha pra ver a divisão ou /chatid se precisar do ID do grupo!'
+            'Oi, gente! Tô por aqui pra cuidar das contas da casa e do racha 50/50 👀\nÉ só mandar as faturas/comprovantes ou chamar /acordar.'
           )
           .catch((err) => {
             logger.warn({ err }, 'Falha ao enviar apresentação no grupo');
@@ -743,7 +740,7 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
   // --------------------------------------------------------------------------
   bot.command('status', async (ctx) => {
     const rawArg = (ctx.match ?? '').trim();
-    const [currentMonth, prevMonth] = getCurrentAndPreviousReferenceMonths();
+    const [, prevMonth] = getCurrentAndPreviousReferenceMonths();
     let refMonth = resolveStatusReferenceMonth(rawArg);
 
     const { data: providers } = await deps.supabase
@@ -799,14 +796,12 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
 
       if (status === 'PAID_RECONCILED') {
         const paidDateStr = cycle?.paid_at
-          ? ` em ${escapeTelegramHtml(cycle.paid_at.slice(0, 10).split('-').reverse().join('/'))}`
+          ? ` (${escapeTelegramHtml(cycle.paid_at.slice(5, 10).split('-').reverse().join('/'))})`
           : '';
         const receiptLink = cycle?.receipt_drive_url
-          ? ` • <a href="${escapeTelegramHtml(cycle.receipt_drive_url)}">Comprovante</a>`
+          ? ` · <a href="${escapeTelegramHtml(cycle.receipt_drive_url)}">Recibo</a>`
           : '';
-        paidLines.push(
-          `✅ <b>${safeName}</b> — <b>${valLabel}</b> (Pago${paidDateStr})${receiptLink}`
-        );
+        paidLines.push(`✅ <b>${safeName}</b> — ${valLabel}${paidDateStr}${receiptLink}`);
       } else {
         const emoji =
           status === 'PDF_CAPTURED'
@@ -814,12 +809,20 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
             : status === 'MANUAL_REQUIRED' || status === 'PROVIDER_DOWN'
               ? '⚠️'
               : '⏳';
-        const friendlyStatus = escapeTelegramHtml(formatFriendlyCycleStatus(status));
+        const shortStatus =
+          status === 'MANUAL_REQUIRED'
+            ? 'manual'
+            : status === 'PDF_CAPTURED'
+              ? 'em aberto'
+              : status === 'PENDING'
+                ? 'aguardando'
+                : formatFriendlyCycleStatus(status).toLowerCase();
         const invoiceLink = cycle?.invoice_drive_url
-          ? ` • <a href="${escapeTelegramHtml(cycle.invoice_drive_url)}">Ver Fatura</a>`
+          ? ` · <a href="${escapeTelegramHtml(cycle.invoice_drive_url)}">Fatura</a>`
           : '';
+        const amountPart = cycle?.amount_cents ? ` ${valLabel}` : '';
         openLines.push(
-          `${emoji} <b>${safeName}</b> — ${friendlyStatus} (${valLabel})${invoiceLink}`
+          `${emoji} <b>${safeName}</b> — ${escapeTelegramHtml(shortStatus)}${amountPart}${invoiceLink}`
         );
       }
     }
@@ -828,17 +831,11 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
     const friendlyMonth = escapeTelegramHtml(formatFriendlyMonthLabel(refMonth));
 
     const messageLines: string[] = [
-      `📊 <b>Resumo das Contas — ${friendlyMonth}</b>`,
+      `📊 <b>${friendlyMonth}</b> (${paidLines.length}/${visibleProviders.length} pagas)`,
+      ...paidLines,
+      ...openLines,
       '',
-      `✅ <b>Contas Já Pagas (${paidLines.length} de ${visibleProviders.length})</b>`,
-      ...(paidLines.length > 0 ? paidLines : ['• Nenhuma conta quitada ainda neste mês.']),
-      '',
-      `⏳ <b>Contas em Aberto / Pendentes (${openLines.length})</b>`,
-      ...(openLines.length > 0 ? openLines : ['🎉 Todas as contas deste mês estão pagas!']),
-      '',
-      `💰 <b>Total:</b> ${escapeTelegramHtml(formatCentsToBrl(split.totalCents))} | ✅ <b>Pago:</b> ${escapeTelegramHtml(formatCentsToBrl(split.paidCents))} | ⏳ <b>Falta pagar:</b> ${escapeTelegramHtml(formatCentsToBrl(split.openCents))}`,
-      `🤝 <b>Racha 50/50:</b> Rezno <b>${escapeTelegramHtml(formatCentsToBrl(split.reznoShareCents))}</b> | Asminn <b>${escapeTelegramHtml(formatCentsToBrl(split.asminnShareCents))}</b>`,
-      `<i>Dica: consulte outro mês com /status novembro ou /status ${escapeTelegramHtml(currentMonth)}, ou use /racha.</i>`,
+      `💰 <b>Total:</b> ${escapeTelegramHtml(formatCentsToBrl(split.totalCents))} | <b>Racha 50/50:</b> ${escapeTelegramHtml(formatCentsToBrl(split.reznoShareCents))} Rezno · ${escapeTelegramHtml(formatCentsToBrl(split.asminnShareCents))} Asminn`,
     ];
 
     await replySafeHtml(ctx, messageLines.join('\n'));
@@ -952,7 +949,7 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
       historyByProvider.set(h.provider_id, list);
     }
 
-    const lines: string[] = ['⏳ *Contas Pendentes de Pagamento ou Captura:*', ''];
+    const lines: string[] = ['⏳ *Pendentes:*'];
     for (const c of cycles) {
       const prov = (
         c as unknown as {
@@ -971,20 +968,27 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
       const effectiveDue = isManual
         ? prediction.predictedDueDate
         : (c.due_date ?? prediction.predictedDueDate);
-      const formattedDue = effectiveDue
-        ? effectiveDue.split('-').reverse().join('/')
+      const shortDue = effectiveDue
+        ? effectiveDue.slice(5, 10).split('-').reverse().join('/')
         : '';
-      const dueLabel = formattedDue
-        ? isManual
-          ? ` — 🔮 Venc. Previsto: *${formattedDue}*`
-          : ` (Venc: ${formattedDue})`
-        : '';
-      const amount = formatCentsToBrl(
+      const shortMonth = formatFriendlyMonthLabel(c.reference_month)
+        .split('/')[0]
+        .slice(0, 3);
+      const amount =
         c.amount_cents ?? prediction.predictedAmountCents
-      );
+          ? ` • ${formatCentsToBrl(c.amount_cents ?? prediction.predictedAmountCents)}`
+          : '';
+      const dueLabel = shortDue
+        ? isManual
+          ? ` • prev. ${shortDue}`
+          : ` • venc. ${shortDue}`
+        : '';
+      const statusText = isManual
+        ? 'Envio manual'
+        : formatFriendlyCycleStatus(c.status);
 
       lines.push(
-        `• *${name}* [${formatFriendlyMonthLabel(c.reference_month)}]: ${formatFriendlyCycleStatus(c.status)} — ${amount}${dueLabel}`
+        `• *${name}* (${shortMonth}) — ${statusText}${amount}${dueLabel}`
       );
     }
 
@@ -1007,7 +1011,7 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
         .maybeSingle();
 
       if (!matched) {
-        await ctx.reply(`❌ Nenhum provedor encontrado para: "${query}".`);
+        await ctx.reply(`❌ Não achei nenhuma conta com "${query}".`);
         return;
       }
       providerId = matched.id;
@@ -1022,44 +1026,30 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
         forceRun: true,
       });
 
-      const targetLabel = providerName ? `*${providerName}*` : '*Todas as contas ativas*';
+      const targetLabel = providerName ? `*${providerName}*` : '*todas as contas*';
       await ctx.reply(
-        `🚀 Execução disparada no GitHub Actions para ${targetLabel} (${refMonth}). Você será notificado aqui assim que finalizar!`,
+        `🚀 Já mandei buscar ${targetLabel} (${refMonth}). Te aviso quando terminar!`,
         { parse_mode: 'Markdown' }
       );
     } catch (err) {
       logger.error({ err }, 'Falha ao disparar workflow no GitHub Actions via /rodar');
-      await ctx.reply('⚠️ Falha ao acionar o GitHub Actions. Verifique o GITHUB_PAT.');
+      await ctx.reply('⚠️ Não consegui disparar a captura agora. Confere o GITHUB_PAT no servidor.');
     }
   });
 
   bot.command('sincronizar', async (ctx) => {
-    await replySafeHtml(
-      ctx,
-      '🔄 <b>Iniciando conciliação de Storage (Supabase Bucket → Google Drive)...</b>'
-    );
+    await replySafeHtml(ctx, '🔄 Conferindo arquivos pendentes pro Drive...');
     try {
-      const diag = deps.driveService.getDiagnostics();
       const summary = await deps.driveService.reconcileBucketToGoogleDrive();
       const firstError = summary.results.find((r) => r.errorMessage)?.errorMessage;
       const lines = [
-        `☁️ <b>Conciliação Supabase Bucket → Google Drive Concluída</b>`,
-        `• <b>Autenticação Google Drive:</b> <code>${escapeTelegramHtml(diag.authMode)}</code> (Pasta: <code>${escapeTelegramHtml(diag.rootFolderId)}</code>)`,
-        ...(diag.initError
-          ? [`• ⚠️ <b>Diagnóstico Drive:</b> ${escapeTelegramHtml(diag.initError)}`]
-          : []),
-        `• <b>Arquivos no Bucket Verificados:</b> ${summary.checkedItems}`,
-        `• <b>Migrados para o Google Drive:</b> ${summary.migratedCount}`,
-        `• <b>Removidos do Bucket (Espaço Liberado):</b> ${summary.removedFromBucketCount}`,
-        `• <b>Mantidos no Bucket para Próxima Tentativa (6h):</b> ${summary.failedCount}`,
-        ...(firstError
-          ? [`• ❌ <b>Motivo da falha:</b> ${escapeTelegramHtml(firstError)}`]
-          : []),
+        `☁️ <b>Sync Drive concluído:</b> ${summary.migratedCount} movido(s), ${summary.failedCount} pendente(s) (de ${summary.checkedItems}).`,
+        ...(firstError ? [`⚠️ ${escapeTelegramHtml(firstError)}`] : []),
       ];
       await replySafeHtml(ctx, lines.join('\n'));
     } catch (err) {
       logger.error({ err }, 'Falha ao executar /sincronizar no Telegram');
-      await ctx.reply('⚠️ Falha ao executar a conciliação de storage.');
+      await ctx.reply('⚠️ Deu erro ao sincronizar os arquivos agora.');
     }
   });
 
@@ -1526,32 +1516,27 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
           barcodeHash: extracted.barcodeHash,
         });
 
-        const title =
+        const headline =
           docKind === 'FATURA'
-            ? '📄 <b>Fatura arquivada automaticamente!</b>'
-            : '✅ <b>Comprovante salvo e conta marcada como PAGA!</b>';
+            ? '📄 Salvei a fatura!'
+            : '✅ Marquei como paga!';
         const effectiveDate =
           docKind === 'COMPROVANTE'
             ? (extracted.paidDate ?? extracted.dueDate)
             : (extracted.dueDate ?? extracted.paidDate);
+        const dateSuffix = effectiveDate
+          ? ` (${effectiveDate.slice(5, 10).split('-').reverse().join('/')})`
+          : '';
+        const storageLink =
+          uploaded.storageProvider === 'GOOGLE_DRIVE'
+            ? `<a href="${escapeTelegramHtml(uploaded.webViewLink)}">Ver no Drive</a>`
+            : `<a href="${escapeTelegramHtml(uploaded.webViewLink)}">Ver arquivo</a>`;
 
         const lines = [
-          title,
-          `• <b>Conta:</b> ${escapeTelegramHtml(chosen.providerName)} (${escapeTelegramHtml(formatFriendlyMonthLabel(cycleRow.reference_month))})`,
-          `• <b>Valor:</b> ${escapeTelegramHtml(formatCentsToBrl(extracted.amountCents ?? cycleRow.amount_cents))}`,
-          ...(effectiveDate
-            ? [
-                `• <b>${docKind === 'COMPROVANTE' && extracted.paidDate ? 'Pagamento' : 'Vencimento'}:</b> ${escapeTelegramHtml(effectiveDate.split('-').reverse().join('/'))}`,
-              ]
+          `<b>${headline}</b> ${escapeTelegramHtml(chosen.providerName)} (${escapeTelegramHtml(formatFriendlyMonthLabel(cycleRow.reference_month))}) — <b>${escapeTelegramHtml(formatCentsToBrl(extracted.amountCents ?? cycleRow.amount_cents))}</b>${escapeTelegramHtml(dateSuffix)} · ${storageLink}`,
+          ...(uploaded.storageProvider !== 'GOOGLE_DRIVE' && uploaded.fallbackReason
+            ? [`⚠️ Salvo no bucket temporário: ${escapeTelegramHtml(uploaded.fallbackReason)}`]
             : []),
-          ...(confidence.matchedSignals.length > 0
-            ? [
-                `• <b>Reconhecido por:</b> ${escapeTelegramHtml(confidence.matchedSignals.join(', '))}`,
-              ]
-            : []),
-          formatStorageSummaryLineHtml(uploaded),
-          '',
-          `<i>Dica: use /status para conferir tudo que já está pago ou /racha para ver a divisão 50/50.</i>`,
         ];
 
         await replySafeHtml(ctx, lines.join('\n'));
@@ -1559,11 +1544,11 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
       }
 
       // Case B: Low confidence, ambiguity, or large value divergence -> show confirmation buttons
-      const topOptions = confidence.rankedOptions.slice(0, 8);
+      const topOptions = confidence.rankedOptions.slice(0, 5);
       if (topOptions.length === 0) {
         await replySafeHtml(
           ctx,
-          `⚠️ Li o valor <b>${escapeTelegramHtml(formatCentsToBrl(extracted.amountCents))}</b>, mas não há nenhuma conta cadastrada para vincular.`
+          `⚠️ Li <b>${escapeTelegramHtml(formatCentsToBrl(extracted.amountCents))}</b>, mas não tem nenhuma conta cadastrada ainda.`
         );
         return;
       }
@@ -1596,36 +1581,27 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
 
       const keyboard = buildReconciliationKeyboard(cacheId, topOptions, activeKind);
       const kindLabel =
-        activeKind === 'COMPROVANTE'
-          ? '🧾 Comprovante de Pagamento'
-          : '📄 Boleto / Fatura';
-
-      const messageLines = [
-        `🤔 <b>Preciso da sua confirmação</b>`,
-        ...(confidence.confirmationReason
-          ? [`• <b>Por quê:</b> ${escapeTelegramHtml(confidence.confirmationReason)}`]
-          : []),
-        `• <b>Documento:</b> ${kindLabel}`,
-        `• <b>Valor lido:</b> ${escapeTelegramHtml(formatCentsToBrl(extracted.amountCents))}`,
-      ];
+        activeKind === 'COMPROVANTE' ? 'comprovante' : 'boleto/fatura';
+      const detailBits: string[] = [];
+      if (extracted.amountCents !== null) {
+        detailBits.push(escapeTelegramHtml(formatCentsToBrl(extracted.amountCents)));
+      }
       if (extracted.beneficiaryHint) {
-        messageLines.push(
-          `• <b>Recebedor:</b> ${escapeTelegramHtml(extracted.beneficiaryHint)}`
-        );
+        detailBits.push(escapeTelegramHtml(extracted.beneficiaryHint));
       }
       if (extracted.paidDate) {
-        const paidLabel = extracted.paidDate.split('-').reverse().join('/');
-        messageLines.push(`• <b>Pagamento:</b> ${escapeTelegramHtml(paidLabel)}`);
+        detailBits.push(`pago ${escapeTelegramHtml(extracted.paidDate.slice(5, 10).split('-').reverse().join('/'))}`);
+      } else if (extracted.dueDate) {
+        detailBits.push(`venc. ${escapeTelegramHtml(extracted.dueDate.slice(5, 10).split('-').reverse().join('/'))}`);
       }
-      if (extracted.dueDate) {
-        const dueLabel = extracted.dueDate.split('-').reverse().join('/');
-        messageLines.push(`• <b>Vencimento:</b> ${escapeTelegramHtml(dueLabel)}`);
-      }
-      messageLines.push(`Escolha abaixo a conta correta:`);
+      const detailsPart =
+        detailBits.length > 0 ? ` (${detailBits.join(' • ')})` : '';
 
-      await replySafeHtml(ctx, messageLines.join('\n'), {
-        reply_markup: keyboard,
-      });
+      await replySafeHtml(
+        ctx,
+        `🤔 Fiquei na dúvida sobre esse <b>${kindLabel}</b>${detailsPart}.\nÉ de qual conta?`,
+        { reply_markup: keyboard }
+      );
     } catch (err) {
       logger.error({ err }, 'Erro ao processar arquivo recebido no Telegram');
       await ctx.reply('❌ Ocorreu um erro ao processar seu arquivo. Tente novamente.');
@@ -1739,14 +1715,13 @@ export async function sendCapturedInvoiceNotification(params: {
   fileName: string;
 }): Promise<void> {
   const targetChats = getSendableTelegramChatIds();
+  const dueLabel = params.dueDate
+    ? params.dueDate.slice(5, 10).split('-').reverse().join('/')
+    : 'a definir';
   const caption = [
-    `📄 *Nova Fatura Capturada!*`,
-    `• *Conta:* ${escapeTelegramMarkdown(params.providerName)} (${params.referenceMonth})`,
-    `• *Valor:* ${formatCentsToBrl(params.amountCents)}`,
-    `• *Vencimento:* ${params.dueDate ?? 'Não identificado'}`,
-    `• *Google Drive:* [Abrir no Drive](${params.driveUrl})`,
-    '',
-    `_Envie a foto ou PDF do comprovante aqui no chat após pagar para conciliar automaticamente._`,
+    `📄 Chegou a fatura de *${escapeTelegramMarkdown(params.providerName)}* (${params.referenceMonth})!`,
+    `Valor: *${formatCentsToBrl(params.amountCents)}* • Vence: *${dueLabel}* • [Abrir no Drive](${params.driveUrl})`,
+    `_Quando pagar, manda o comprovante aqui!_`,
   ].join('\n');
 
   for (const chatId of targetChats) {

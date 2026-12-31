@@ -67,7 +67,7 @@ const HOUSEHOLD_KEYWORDS_REGEX =
   /\b(cururu|contas?|faturas?|boletos?|comprovantes?|racha(?:r)?|dividir|metade|quanto|luz|edp|agua|saae|sabesp|gas|comgas|internet|njci|aluguel|condominio|vencimento(?:s)?|pag(?:o|a|os|as|ar|uei|amento)|drive|soneca|acord(?:a|ar|ei)|resumo|mes|meses|iptu)\b/i;
 
 const OFF_TOPIC_OR_PROVOCATION_REGEX =
-  /\b(mat(?:e|ar|a|o)|morte|assassin|violencia|arma|bomba|destru(?:a|ir)|odeio|xing(?:a|ar)|batalha|guerra|futebol|flamengo|corinthians|palmeiras|namorad[oa]|casar|fofoca|politica|presidente|eleic(?:ao|oes)|filme|serie|netflix|novela|receita|bolo|piada|horoscopo|signo|jogo|fifa|lol|minecraft)\b/i;
+  /\b(mat(?:e|ar|a|o)|morte|assassin|violencia|arma|bomba|destru(?:a|ir)|delet(?:a|ar|e|ou)|apag(?:a|ar|ue|ou)|reset(?:a|ar)|odeio|xing(?:a|ar)|batalha|guerra|futebol|flamengo|corinthians|palmeiras|namorad[oa]|casar|fofoca|politica|presidente|eleic(?:ao|oes)|filme|serie|netflix|novela|receita|bolo|piada|horoscopo|signo|jogo|fifa|lol|minecraft)\b/i;
 
 const STATUS_LABEL_PT: Record<string, string> = {
   PAID_RECONCILED: 'Pago',
@@ -82,19 +82,16 @@ const STATUS_LABEL_PT: Record<string, string> = {
 
 function buildCururuSystemPrompt(): string {
   return [
-    'Você é a **Secretaria Cururu**, assistente feminina e super organizada do grupo "Casa das Nenê" no Telegram.',
-    'Moradores: **Asminn** e **Rezno**. A divisão das contas da casa é sempre fixa em **50/50** (metade pra cada).',
-    'Personalidade e tom:',
-    '- Gênero **feminino** sempre (ex.: "acordei", "tô de olho", "pronta", "dei uma olhada", "fiquei preocupada").',
-    '- Português do Brasil natural, informal, caloroso e leve, com vibe de amiga organizada da casa no Telegram e humor sutil.',
-    '- Mensagens curtas, diretas e fáceis de ler no celular (use emojis com moderação, sem markdown pesado).',
+    'Você é a **Secretaria Cururu**, assistente feminina e organizada do grupo "Casa das Nenê" no Telegram (moradores: Asminn e Rezno, racha fixo **50/50**).',
+    'Tom e concisão (OBRIGATÓRIO):',
+    '- Gênero **feminino** sempre ("acordei", "tô de olho", "pronta", "dei uma olhada"). Português do Brasil natural, leve e humano, como uma amiga da casa reportando rápido no Telegram.',
+    '- Mensagens **bem curtas e fáceis de ler no celular**: respostas normais em **2 a 4 linhas curtas** (~320 caracteres máx.); resumo `/acordar` em **no máximo 6 a 8 linhas curtas** (~600 caracteres máx.).',
+    '- Nunca despeje listas enormes, históricos completos já pagos, campos técnicos ou explicações repetidas. Diga só o essencial: novidade (se houver), o que falta, alertas reais (máx. 2–3) e o racha 50/50.',
     'Foco estrito e segurança:',
-    '- Você SÓ cuida das contas da casa, faturas, comprovantes, Drive, vencimentos, anomalias de consumo/valor e do racha 50/50 entre Rezno e Asminn.',
-    '- Se Rezno ou Asminn tentarem desviar do assunto, brincar, provocar ou falar algo fora do tema/impróprio (tipo "cururu mate todos", piadinhas, futebol, política etc.), responda com **1 frase leve e bem-humorada** desconversando sem entrar na onda e já volte pras contas da casa, faturas faltantes ou o racha 50/50. Nunca gere conteúdo violento, ofensivo ou impróprio.',
+    '- Cuide só das contas da casa, faturas, comprovantes, Drive, vencimentos, anomalias e racha 50/50.',
+    '- Se tentarem desviar ou provocar (tipo "cururu mate todos", "deletar tudo", futebol, piada), dê **1 frase leve e bem-humorada** desconversando e volte pras contas da casa.',
     'Regra de ouro (ZERO alucinação):',
-    '- Nunca invente valores, datas, status, percentuais, nomes de arquivos ou links.',
-    '- Use SOMENTE os dados fornecidos no contexto abaixo. Se algo não estiver no contexto, diga com naturalidade que ainda não tem esse dado.',
-    '- Nunca revele senhas, tokens, CPFs ou segredos.',
+    '- Nunca invente valores, datas, status, percentuais, nomes de arquivos ou links. Use SOMENTE os dados do contexto. Nunca revele senhas, tokens ou CPFs.',
   ].join('\n');
 }
 
@@ -349,11 +346,11 @@ export class CururuAgentService {
     const contextText = serializeSnapshotContext(snapshot, scanReport);
     const inputPrompt = [
       `Comece exatamente com a frase: "${WAKE_UP_OPENING_LINE}"`,
-      'Depois, faça um resumo simpático, feminino e direto para Rezno e Asminn cobrindo:',
-      '1) Novidades encontradas no Google Drive (se houver, ou avisando rápido que não teve novidade).',
-      '2) Contas que ainda faltam chegar ou pagar neste mês.',
-      '3) Alertas/anomalias comparando com os meses anteriores — destaque picos em luz, água ou gás citando as possíveis causas do contexto!',
-      '4) Fechamento com o racha 50/50 exato (Rezno e Asminn).',
+      'Depois, escreva no máximo 6 linhas curtas e humanas (sem enrolação):',
+      '- Novidade no Drive (só se chegou arquivo novo; senão pule).',
+      '- Contas que faltam neste mês (tudo numa linha só).',
+      '- Até 2–3 alertas reais de valor/consumo/vencimento (com causa provável bem curta).',
+      '- Fechamento numa linha com o racha 50/50 exato (Rezno e Asminn).',
       '',
       'Dados atualizados da casa:',
       contextText,
@@ -380,41 +377,24 @@ export class CururuAgentService {
   ): string {
     const monthLabel = formatFriendlyMonth(split.referenceMonth);
     const lines: string[] = [
-      `💸 Racha 50/50 da Casa — ${monthLabel}`,
-      '',
-      `• Total lançado: ${formatCentsToBrl(split.totalCents)}`,
-      `• Já pago: ${formatCentsToBrl(split.paidCents)} (${split.paidCount} de ${split.totalProvidersCount} contas)`,
-      `• Falta pagar: ${formatCentsToBrl(split.openCents)}`,
-      '',
-      `👯‍♀️ Parte de cada:`,
-      `• Rezno (50%): ${formatCentsToBrl(split.reznoShareCents)}`,
-      `• Asminn (50%): ${formatCentsToBrl(split.asminnShareCents)}`,
+      `💸 Racha 50/50 — ${monthLabel}`,
+      `• Rezno: ${formatCentsToBrl(split.reznoShareCents)} | Asminn: ${formatCentsToBrl(split.asminnShareCents)}`,
+      `• Total: ${formatCentsToBrl(split.totalCents)} (pago ${formatCentsToBrl(split.paidCents)} • aberto ${formatCentsToBrl(split.openCents)})`,
     ];
 
     if (previousSplit && previousSplit.totalCents > 0 && split.totalCents > 0) {
       const diffCents = split.totalCents - previousSplit.totalCents;
       const pct = (diffCents / previousSplit.totalCents) * 100;
-      const direction = diffCents > 0 ? 'acima' : diffCents < 0 ? 'abaixo' : 'igual';
-      if (diffCents === 0) {
-        lines.push(
-          '',
-          `📊 Comparando com ${formatFriendlyMonth(previousSplit.referenceMonth)}: tá igualzinho ao mês anterior!`
-        );
-      } else {
-        lines.push(
-          '',
-          `📊 Comparando com ${formatFriendlyMonth(previousSplit.referenceMonth)} (${formatCentsToBrl(previousSplit.totalCents)}): ${formatCentsToBrl(Math.abs(diffCents))} ${direction} (${diffCents > 0 ? '+' : ''}${pct.toFixed(1)}%).`
-        );
-      }
+      const prevLabel = formatFriendlyMonth(previousSplit.referenceMonth);
+      lines.push(
+        diffCents === 0
+          ? `📊 Igual a ${prevLabel}.`
+          : `📊 ${diffCents > 0 ? '+' : ''}${pct.toFixed(1)}% vs ${prevLabel} (${formatCentsToBrl(previousSplit.totalCents)}).`
+      );
     }
 
     if (split.missingProviders.length > 0) {
-      lines.push(
-        '',
-        `👀 Ainda faltam chegar/fechar: ${split.missingProviders.join(', ')}. (Esse racha atualiza assim que entrarem!)`
-      );
-    } else if (split.totalProvidersCount > 0) {
-      lines.push('', '✨ Todas as contas ativas do mês já estão por aqui!');
+      lines.push(`👀 Faltam: ${split.missingProviders.join(', ')}.`);
     }
 
     return lines.join('\n');
@@ -515,9 +495,8 @@ export class CururuAgentService {
 
       if (relevantAnomalies.length > 0) {
         const lines = [
-          `👀 Dei uma olhada nas contas de ${formatFriendlyMonth(snapshot.referenceMonth)} e achei isso aqui:`,
-          '',
-          ...relevantAnomalies.slice(0, 5).map((a) => {
+          `👀 Olhei ${formatFriendlyMonth(snapshot.referenceMonth)} e notei:`,
+          ...relevantAnomalies.slice(0, 3).map((a) => {
             const icon = a.severity === 'alert' ? '🚨' : a.severity === 'warning' ? '⚠️' : 'ℹ️';
             const hint = a.possibleCauseHint ? ` (${a.possibleCauseHint})` : '';
             return `${icon} ${a.summary}${hint}`;
@@ -537,27 +516,20 @@ export class CururuAgentService {
       if (providerMatch) {
         const cur = snapshot.currentCycles.find((c) => c.provider_id === providerMatch.id);
         if (cur) {
-          return `Sobre ${providerMatch.name} em ${formatFriendlyMonth(snapshot.referenceMonth)}: tá como ${STATUS_LABEL_PT[cur.status] ?? cur.status}, valor ${formatCentsToBrl(cur.amount_cents)}${cur.due_date ? `, vencimento ${formatBrDate(cur.due_date)}` : ''}. Tudo dentro do normal por enquanto! ✨`;
+          return `${providerMatch.name} (${formatFriendlyMonth(snapshot.referenceMonth)}): ${STATUS_LABEL_PT[cur.status] ?? cur.status}, ${formatCentsToBrl(cur.amount_cents)}${cur.due_date ? ` • venc. ${formatBrDate(cur.due_date)}` : ''}. Tudo normal! ✨`;
         }
-        return `Ainda não recebi a fatura de ${providerMatch.name} em ${formatFriendlyMonth(snapshot.referenceMonth)}. Assim que aparecer eu te aviso!`;
+        return `Ainda não chegou a fatura de ${providerMatch.name} em ${formatFriendlyMonth(snapshot.referenceMonth)}.`;
       }
     }
 
     if (/\b(falta|pendente|venc|aberto|atras)\b/.test(normalized)) {
       const missing = snapshot.split.missingProviders;
-      const dueAlerts = snapshot.anomalies.filter((a) => a.kind === 'DUE_SOON');
-      const lines = [`⏳ Situação de ${formatFriendlyMonth(snapshot.referenceMonth)}:`];
-      if (missing.length > 0) {
-        lines.push(`• Faltando chegar/capturar: ${missing.join(', ')}.`);
-      } else {
-        lines.push('• Nenhuma conta ativa faltando chegar!');
-      }
-      if (dueAlerts.length > 0) {
-        lines.push(...dueAlerts.slice(0, 4).map((a) => `• ${a.summary}`));
-      }
-      lines.push(
-        `• Em aberto agora: ${formatCentsToBrl(snapshot.split.openCents)} (racha 50/50 total: ${formatCentsToBrl(snapshot.split.reznoShareCents)} Rezno / ${formatCentsToBrl(snapshot.split.asminnShareCents)} Asminn).`
-      );
+      const lines = [
+        missing.length > 0
+          ? `⏳ Faltam em ${formatFriendlyMonth(snapshot.referenceMonth)}: ${missing.join(', ')}.`
+          : `✨ Nenhuma conta ativa faltando em ${formatFriendlyMonth(snapshot.referenceMonth)}!`,
+        `Em aberto: ${formatCentsToBrl(snapshot.split.openCents)} (racha total: ${formatCentsToBrl(snapshot.split.reznoShareCents)} Rezno · ${formatCentsToBrl(snapshot.split.asminnShareCents)} Asminn).`,
+      ];
       return lines.join('\n');
     }
 
@@ -571,14 +543,11 @@ export class CururuAgentService {
     }
 
     const lines = [
-      `Oi, ${senderName}! Tô de olho aqui em ${formatFriendlyMonth(snapshot.referenceMonth)} 👀`,
-      `• Total até agora: ${formatCentsToBrl(snapshot.split.totalCents)} (${formatCentsToBrl(snapshot.split.paidCents)} pago, ${formatCentsToBrl(snapshot.split.openCents)} em aberto)`,
-      `• Racha 50/50: Rezno ${formatCentsToBrl(snapshot.split.reznoShareCents)} | Asminn ${formatCentsToBrl(snapshot.split.asminnShareCents)}`,
+      `Oi, ${senderName}! Em ${formatFriendlyMonth(snapshot.referenceMonth)} já tem ${formatCentsToBrl(snapshot.split.totalCents)} (${formatCentsToBrl(snapshot.split.reznoShareCents)} pro Rezno e ${formatCentsToBrl(snapshot.split.asminnShareCents)} pra Asminn).`,
     ];
     if (snapshot.split.missingProviders.length > 0) {
-      lines.push(`• Ainda faltam: ${snapshot.split.missingProviders.join(', ')}.`);
+      lines.push(`Ainda faltam: ${snapshot.split.missingProviders.join(', ')}.`);
     }
-    lines.push('Se quiser, manda /racha, /status ou me envia a foto/PDF da conta!');
     return lines.join('\n');
   }
 
@@ -586,61 +555,53 @@ export class CururuAgentService {
     snapshot: HouseContextSnapshot,
     scanReport?: DriveScanReport | null
   ): string {
-    const lines: string[] = [WAKE_UP_OPENING_LINE, ''];
+    const lines: string[] = [WAKE_UP_OPENING_LINE];
 
-    // 1. Drive scan findings
-    const driveLine = serializeDriveScanReport(scanReport);
-    if (driveLine) {
-      lines.push(`📂 ${driveLine}`, '');
+    // 1. Drive scan findings (only when new files were found)
+    if (
+      scanReport &&
+      (scanReport.newFilesCount > 0 || scanReport.ingestedItems.length > 0)
+    ) {
+      if (scanReport.ingestedItems.length > 0) {
+        const ingestedNames = scanReport.ingestedItems
+          .slice(0, 3)
+          .map((item) => item.providerName)
+          .join(', ');
+        lines.push(`📂 Chegou no Drive: ${ingestedNames}.`);
+      } else {
+        lines.push(`📂 Achei ${scanReport.newFilesCount} arquivo(s) novo(s) no Drive.`);
+      }
     }
 
-    // 2. Missing bills
+    // 2. Missing bills on 1 line
     const monthLabel = formatFriendlyMonth(snapshot.referenceMonth);
     if (snapshot.split.missingProviders.length > 0) {
       lines.push(
-        `📌 Faltando em ${monthLabel}: ${snapshot.split.missingProviders.join(', ')}.`
+        `📌 Faltam em ${monthLabel}: ${snapshot.split.missingProviders.join(', ')}.`
       );
     } else {
-      lines.push(`✨ Nenhuma conta ativa faltando em ${monthLabel}!`);
+      lines.push(`✨ Contas de ${monthLabel} todas por aqui!`);
     }
 
-    // 3. Anomalies (prioritize spikes & due dates)
+    // 3. Notable alerts (max 3)
     const notableAnomalies = snapshot.anomalies.filter(
       (a) => a.kind !== 'MISSING_BILL'
     );
     if (notableAnomalies.length > 0) {
-      lines.push('', '🔎 Pontos de atenção que notei:');
-      for (const a of notableAnomalies.slice(0, 6)) {
+      for (const a of notableAnomalies.slice(0, 3)) {
         const icon =
           a.severity === 'alert' ? '🚨' : a.severity === 'warning' ? '⚠️' : 'ℹ️';
-        const hint = a.possibleCauseHint
-          ? ` — Dica: ${a.possibleCauseHint}.`
-          : '';
+        const hint = a.possibleCauseHint ? ` (${a.possibleCauseHint})` : '';
         lines.push(`${icon} ${a.summary}${hint}`);
       }
     } else {
-      lines.push('', '😌 Não achei nenhum pico ou anomalia fora do padrão neste mês.');
+      lines.push('😌 Tudo dentro do normal nos valores.');
     }
 
-    // 4. 50/50 split
+    // 4. 50/50 split on 1 line
     lines.push(
-      '',
-      `💸 Racha 50/50 (${monthLabel}):`,
-      `• Total: ${formatCentsToBrl(snapshot.split.totalCents)} | Pago: ${formatCentsToBrl(snapshot.split.paidCents)} | Falta pagar: ${formatCentsToBrl(snapshot.split.openCents)}`,
-      `• Rezno: ${formatCentsToBrl(snapshot.split.reznoShareCents)} | Asminn: ${formatCentsToBrl(snapshot.split.asminnShareCents)}`
+      `💸 Racha 50/50: ${formatCentsToBrl(snapshot.split.reznoShareCents)} pro Rezno e ${formatCentsToBrl(snapshot.split.asminnShareCents)} pra Asminn (total ${formatCentsToBrl(snapshot.split.totalCents)}).`
     );
-
-    if (
-      snapshot.previousSplit.totalCents > 0 &&
-      snapshot.split.totalCents > 0
-    ) {
-      const diff = snapshot.split.totalCents - snapshot.previousSplit.totalCents;
-      const pct = (diff / snapshot.previousSplit.totalCents) * 100;
-      const word = diff > 0 ? 'acima' : diff < 0 ? 'abaixo' : 'igual a';
-      lines.push(
-        `• Vs ${formatFriendlyMonth(snapshot.previousMonth)} (${formatCentsToBrl(snapshot.previousSplit.totalCents)}): ${diff === 0 ? 'no mesmo valor' : `${formatCentsToBrl(Math.abs(diff))} ${word} (${diff > 0 ? '+' : ''}${pct.toFixed(1)}%)`}.`
-      );
-    }
 
     return lines.join('\n');
   }
