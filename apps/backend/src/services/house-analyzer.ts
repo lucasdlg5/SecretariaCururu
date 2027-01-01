@@ -6,7 +6,9 @@ import {
   type BillProviderRow,
   type BillSplitSummary,
   type TypedSupabaseClient,
+  formatDateBr,
   formatReferenceMonth,
+  toSaoPauloDate,
 } from '@secretaria/shared';
 
 export interface HouseContextSnapshot {
@@ -57,7 +59,7 @@ function computeMedian(values: number[]): number | null {
 }
 
 function formatBrDate(isoDate: string): string {
-  return isoDate.slice(0, 10).split('-').reverse().join('/');
+  return formatDateBr(isoDate, { withYear: true });
 }
 
 function formatBrlPlain(cents: number): string {
@@ -176,11 +178,11 @@ export function analyzeHouseAnomalies(
 ): AnomalyInsight[] {
   const insights: AnomalyInsight[] = [];
   const currentCalendarMonth = formatReferenceMonth(now);
-  const todayUtcMs = Date.UTC(
-    now.getUTCFullYear(),
-    now.getUTCMonth(),
-    now.getUTCDate()
-  );
+  const todayBr = toSaoPauloDate(now.toISOString()) ?? now.toISOString().slice(0, 10);
+  const [todayY, todayM, todayD] = todayBr
+    .split('-')
+    .map((n) => Number.parseInt(n, 10));
+  const todayUtcMs = Date.UTC(todayY, todayM - 1, todayD);
 
   const cyclesByProvider = new Map<string, BillCycleRow[]>();
   for (const cycle of allCycles) {
@@ -411,7 +413,7 @@ export function analyzeHouseAnomalies(
     const isMissingEligible =
       targetMonth < currentCalendarMonth ||
       (targetMonth === currentCalendarMonth &&
-        now.getUTCDate() >= provider.trigger_day);
+        todayD >= provider.trigger_day);
 
     if (
       provider.is_active &&

@@ -11,6 +11,7 @@ import {
   type UpdateExecutionLogInput,
   type UpdateProviderInput,
   parseBrlToCents,
+  toSaoPauloDate,
 } from '@secretaria/shared';
 
 const CYCLE_STATUS_OPTIONS: Array<{ value: CycleStatus; label: string }> = [
@@ -122,7 +123,7 @@ export const BillCycleEditModal: React.FC<BillCycleEditModalProps> = ({
     centsToInputBrl(cycle?.amount_cents)
   );
   const [dueDate, setDueDate] = useState<string>(cycle?.due_date?.slice(0, 10) ?? '');
-  const [paidDate, setPaidDate] = useState<string>(cycle?.paid_at?.slice(0, 10) ?? '');
+  const [paidDate, setPaidDate] = useState<string>(toSaoPauloDate(cycle?.paid_at) ?? '');
   const [invoiceUrl, setInvoiceUrl] = useState<string>(cycle?.invoice_drive_url ?? '');
   const [receiptUrl, setReceiptUrl] = useState<string>(cycle?.receipt_drive_url ?? '');
   const [consumptionValue, setConsumptionValue] = useState<string>(

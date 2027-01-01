@@ -30,6 +30,7 @@ import {
   type BillCycleRow,
   type BillProviderRow,
   formatCentsToBrl,
+  formatReferenceMonth,
   predictDueDateFromHistory,
 } from '@secretaria/shared';
 import { MonthlyIndividualBreakdownSection } from './MonthlyIndividualBreakdownSection.js';
@@ -193,13 +194,22 @@ export const BIAnalyticsView: React.FC<BIAnalyticsViewProps> = ({
   onDeleteCycle,
   triggeringId,
 }) => {
-  // Compute historical due date predictions for all active providers for the next cycle (2026-09 / 2026-10)
+  // Compute historical due date predictions for all active providers for the next cycle
+  // (the month after the most recent cycle on record, instead of a hardcoded month).
+  const latestMonth = allCycles.reduce(
+    (max, c) => (c.reference_month > max ? c.reference_month : max),
+    formatReferenceMonth()
+  );
+  const [latestYear, latestMon] = latestMonth.split('-').map((n) => Number.parseInt(n, 10));
+  const nextDate = new Date(Date.UTC(latestYear, latestMon, 1));
+  const nextReferenceMonth = `${nextDate.getUTCFullYear()}-${String(nextDate.getUTCMonth() + 1).padStart(2, '0')}`;
   const predictions = providers.map((prov) => {
     const provCycles = allCycles.filter((c) => c.provider_id === prov.id);
     const pred = predictDueDateFromHistory({
-      targetReferenceMonth: '2026-09',
+      targetReferenceMonth: nextReferenceMonth,
       historicalCycles: provCycles,
       defaultDueDay: prov.due_day_default,
+      category: prov.category,
     });
     return {
       provider: prov,

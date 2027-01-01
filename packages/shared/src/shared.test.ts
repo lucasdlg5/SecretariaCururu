@@ -195,6 +195,54 @@ describe('Zod Workflow Schemas & Seed Templates Validation', () => {
     expect(edpPrediction.predictedAmountCents).toBe(19363);
   });
 
+  it('uses the category to place post-paid bills in the following month, even without or with noisy history', async () => {
+    const { predictDueDateFromHistory } = await import('./supabase.js');
+
+    // No history: Luz Dez/2026 must fall due on 08/01/2027, not 08/12/2026
+    const luzNoHistory = predictDueDateFromHistory({
+      targetReferenceMonth: '2026-12',
+      historicalCycles: [],
+      defaultDueDay: 8,
+      category: 'LUZ',
+    });
+    expect(luzNoHistory.predictedDueDate).toBe('2027-01-08');
+    expect(luzNoHistory.monthOffset).toBe(1);
+
+    // Aluguel: same month, day 30
+    const rentNoHistory = predictDueDateFromHistory({
+      targetReferenceMonth: '2026-12',
+      historicalCycles: [],
+      defaultDueDay: 30,
+      category: 'ALUGUEL',
+    });
+    expect(rentNoHistory.predictedDueDate).toBe('2026-12-30');
+    expect(rentNoHistory.monthOffset).toBe(0);
+
+    // Noisy history (a wrong same-month due date + late UTC payment) must not flip Água to the same month
+    const agua = predictDueDateFromHistory({
+      targetReferenceMonth: '2027-01',
+      historicalCycles: [
+        { reference_month: '2026-12', due_date: '2026-12-13' },
+        { reference_month: '2026-11', due_date: '2026-12-13' },
+        { reference_month: '2026-10', paid_at: '2026-11-14T01:00:00Z' },
+      ],
+      defaultDueDay: 13,
+      category: 'AGUA',
+    });
+    expect(agua.predictedDueDate).toBe('2027-02-15'); // 13/02/2027 is a Saturday -> Monday 15
+  });
+
+  it('formats UTC timestamps and reference months in America/Sao_Paulo', async () => {
+    const { formatDateBr, formatReferenceMonth, toSaoPauloDate } = await import('./supabase.js');
+    expect(toSaoPauloDate('2026-12-11T01:17:00Z')).toBe('2026-12-10');
+    expect(toSaoPauloDate('2026-12-30')).toBe('2026-12-30');
+    expect(formatDateBr('2026-12-11T01:17:00Z', { withTime: true })).toBe('10/12 22:17');
+    expect(formatDateBr('2026-12-09', { withYear: true })).toBe('09/12/2026');
+    expect(formatDateBr(null)).toBe('--');
+    expect(formatReferenceMonth(new Date('2027-01-01T01:30:00Z'))).toBe('2026-12');
+    expect(formatReferenceMonth(new Date('2027-01-01T03:00:00Z'))).toBe('2027-01');
+  });
+
   it('validates manual edit & upsert Zod schemas for bill_cycles, bill_providers, and execution_logs', () => {
     expect(
       UpdateBillCycleInputSchema.safeParse({

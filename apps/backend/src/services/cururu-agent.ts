@@ -5,6 +5,7 @@ import {
   type BillSplitSummary,
   createSanitizedLogger,
   formatCentsToBrl,
+  formatDateBr,
   sanitizeLogText,
 } from '@secretaria/shared';
 import type { DriveScanReport } from './drive-watcher.js';
@@ -53,7 +54,7 @@ function formatFriendlyMonth(referenceMonth: string): string {
 
 function formatBrDate(isoDate: string | null | undefined): string {
   if (!isoDate) return 'sem data';
-  return isoDate.slice(0, 10).split('-').reverse().join('/');
+  return formatDateBr(isoDate, { withYear: true });
 }
 
 function normalizeForMatch(text: string): string {
@@ -85,13 +86,15 @@ function buildCururuSystemPrompt(): string {
     'Você é a **Secretaria Cururu**, assistente feminina e organizada do grupo "Casa das Nenê" no Telegram (moradores: Asminn e Rezno, racha fixo **50/50**).',
     'Tom e concisão (OBRIGATÓRIO):',
     '- Gênero **feminino** sempre ("acordei", "tô de olho", "pronta", "dei uma olhada"). Português do Brasil natural, leve e humano, como uma amiga da casa reportando rápido no Telegram.',
-    '- Mensagens **bem curtas e fáceis de ler no celular**: respostas normais em **2 a 4 linhas curtas** (~320 caracteres máx.); resumo `/acordar` em **no máximo 6 a 8 linhas curtas** (~600 caracteres máx.).',
+    '- Mensagens **bem curtas e fáceis de ler no celular**: respostas normais em **2 a 4 linhas curtas** (~320 caracteres máx.); resumo `/acordar` em **no máximo 6 a 8 linhas curtas** (~600 caracteres máx.). Só quando pedirem **análise anual ou histórico**, use até **6 a 8 linhas curtas** (~650 caracteres máx.) resumindo evolução, mínimo/máximo, variação e causa provável sem enrolação.',
     '- Nunca despeje listas enormes, históricos completos já pagos, campos técnicos ou explicações repetidas. Diga só o essencial: novidade (se houver), o que falta, alertas reais (máx. 2–3) e o racha 50/50.',
     'Foco estrito e segurança:',
     '- Cuide só das contas da casa, faturas, comprovantes, Drive, vencimentos, anomalias e racha 50/50.',
     '- Se tentarem desviar ou provocar (tipo "cururu mate todos", "deletar tudo", futebol, piada), dê **1 frase leve e bem-humorada** desconversando e volte pras contas da casa.',
     'Regra de ouro (ZERO alucinação):',
     '- Nunca invente valores, datas, status, percentuais, nomes de arquivos ou links. Use SOMENTE os dados do contexto. Nunca revele senhas, tokens ou CPFs.',
+    '- Para comparações e tendências use o **histórico dos últimos 12 meses** do contexto (não diga que só tem 2 meses). Se um mês aparecer como "sem registro", diga que essa fatura não está no Drive/sistema em vez de supor valores.',
+    '- Contas pós-pagas de consumo (Luz, Gás, Água, Internet) vencem no **mês seguinte** ao de referência; Aluguel e Condomínio vencem no próprio mês. Todas as datas já estão no horário de Brasília.',
   ].join('\n');
 }
 
@@ -172,9 +175,76 @@ function serializeDriveScanReport(scanReport?: DriveScanReport | null): string {
   return parts.join(' ');
 }
 
-function serializeSnapshotContext(
+const SHORT_MONTHS_PT = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
+
+function shortMonthLabel(referenceMonth: string): string {
+  const [year, month] = referenceMonth.split('-');
+  const label = SHORT_MONTHS_PT[Number.parseInt(month, 10) - 1];
+  return label ? `${label}/${year.slice(2)}` : referenceMonth;
+}
+
+function listLastMonths(referenceMonth: string, count: number): string[] {
+  const [year, month] = referenceMonth.split('-').map((n) => Number.parseInt(n, 10));
+  const months: string[] = [];
+  for (let i = count - 1; i >= 0; i -= 1) {
+    const d = new Date(Date.UTC(year, month - 1 - i, 1));
+    months.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`);
+  }
+  return months;
+}
+
+/**
+ * Compact per-provider history of the last 12 months so Cururu can compare the whole year
+ * (e.g. "Luz: mai/26 R$ 90,25 (95 kWh) pago · jun/26 ..."). Months without any record are listed
+ * explicitly so she says "não tenho set/out" instead of pretending she only knows 2 months.
+ */
+export function serializeYearHistory(snapshot: HouseContextSnapshot): string[] {
+  const months = listLastMonths(snapshot.referenceMonth, 12);
+  const firstMonth = months[0];
+  const lines: string[] = [
+    `Histórico dos últimos 12 meses (${shortMonthLabel(firstMonth)} a ${shortMonthLabel(snapshot.referenceMonth)}), por conta:`,
+  ];
+  for (const provider of snapshot.providers) {
+    const byMonth = new Map(
+      snapshot.allCycles
+        .filter((c) => c.provider_id === provider.id && c.reference_month >= firstMonth && c.reference_month <= snapshot.referenceMonth)
+        .map((c) => [c.reference_month, c])
+    );
+    if (byMonth.size === 0) continue;
+    const firstKnown = months.find((m) => byMonth.has(m)) ?? firstMonth;
+    const entries: string[] = [];
+    const missing: string[] = [];
+    for (const m of months) {
+      if (m < firstKnown) continue;
+      const c = byMonth.get(m);
+      if (!c) {
+        missing.push(shortMonthLabel(m));
+        continue;
+      }
+      const extra = c as BillCycleRow & { consumption_value?: number | null; consumption_unit?: string | null };
+      const consumption =
+        extra.consumption_value !== null && extra.consumption_value !== undefined
+          ? ` (${extra.consumption_value} ${extra.consumption_unit ?? ''})`.replace(' )', ')')
+          : '';
+      const value = c.amount_cents !== null && c.amount_cents !== undefined ? formatCentsToBrl(c.amount_cents) : 'sem valor';
+      const statusTag =
+        c.status === 'PAID_RECONCILED'
+          ? ' pago'
+          : c.status === 'PDF_CAPTURED'
+            ? ' aberto'
+            : '';
+      entries.push(`${shortMonthLabel(m)} ${value}${consumption}${statusTag}`);
+    }
+    const missingNote = missing.length > 0 ? ` | sem registro: ${missing.join(', ')}` : '';
+    lines.push(`- ${provider.name}: ${entries.join(' · ')}${missingNote}`);
+  }
+  return lines;
+}
+
+export function serializeSnapshotContext(
   snapshot: HouseContextSnapshot,
-  scanReport?: DriveScanReport | null
+  scanReport?: DriveScanReport | null,
+  now: Date = new Date()
 ): string {
   const currentByProvider = new Map(
     snapshot.currentCycles.map((c) => [c.provider_id, c])
@@ -191,6 +261,7 @@ function serializeSnapshotContext(
   );
 
   const lines: string[] = [
+    `Hoje (Brasília): ${formatDateBr(now.toISOString(), { withYear: true })}`,
     `Mês em foco: ${formatFriendlyMonth(snapshot.referenceMonth)} (${snapshot.referenceMonth})`,
     `Resumo financeiro ${snapshot.referenceMonth}: Total ${formatCentsToBrl(snapshot.split.totalCents)} | Pago ${formatCentsToBrl(snapshot.split.paidCents)} | Em aberto ${formatCentsToBrl(snapshot.split.openCents)} | Quitadas: ${snapshot.split.paidCount}/${snapshot.split.totalProvidersCount}`,
     `Racha 50/50 (${snapshot.referenceMonth}): Rezno ${formatCentsToBrl(snapshot.split.reznoShareCents)} | Asminn ${formatCentsToBrl(snapshot.split.asminnShareCents)}`,
@@ -207,6 +278,8 @@ function serializeSnapshotContext(
     ...visibleProviders.map((p) =>
       summarizeCycleLine(p.name, p.category, previousByProvider.get(p.id))
     ),
+    '',
+    ...serializeYearHistory(snapshot),
     '',
     `Anomalias e alertas detectados (${snapshot.anomalies.length}):`,
     ...(snapshot.anomalies.length > 0
