@@ -31,6 +31,7 @@ import {
   type LiveCaptureRun,
   formatCentsToBrl,
   predictDueDateFromHistory,
+  toSaoPauloDate,
 } from '@secretaria/shared';
 import { LiveCapturePanel } from './LiveCapturePanel.js';
 
@@ -175,7 +176,7 @@ const STATUS_BADGE: Record<
 
 function formatDateBr(isoDate?: string | null): string {
   if (!isoDate) return '—';
-  const clean = isoDate.slice(0, 10);
+  const clean = toSaoPauloDate(isoDate) ?? '';
   if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) return isoDate;
   return clean.split('-').reverse().join('/');
 }
@@ -340,6 +341,7 @@ export const MonthlyIndividualBreakdownSection: React.FC<
           targetReferenceMonth: filterMonth,
           historicalCycles: providerHistory,
           defaultDueDay: provider.due_day_default,
+          category: provider.category,
         });
 
         const effectiveAmountCents =

@@ -3,6 +3,7 @@ import pdfParse from 'pdf-parse';
 import { GoogleGenAI } from '@google/genai';
 import {
   createSanitizedLogger,
+  formatReferenceMonth,
   parseBrlToCents,
   sanitizeLogText,
 } from '@secretaria/shared';
@@ -432,8 +433,9 @@ export function extractReferenceMonthFromHint(
     const monthNum = MONTH_NAME_MAP[namedOnly[1]];
     if (monthNum) {
       const parsedMonth = Number.parseInt(monthNum, 10);
-      const currentYear = now.getUTCFullYear();
-      const currentMonth = now.getUTCMonth() + 1;
+      const [currentYear, currentMonth] = formatReferenceMonth(now)
+        .split('-')
+        .map((n) => Number.parseInt(n, 10));
       const year = currentMonth <= 2 && parsedMonth >= 11 ? currentYear - 1 : currentYear;
       return `${year}-${monthNum}`;
     }

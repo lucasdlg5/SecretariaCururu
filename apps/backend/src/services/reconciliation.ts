@@ -1,4 +1,4 @@
-import type { BillCategory, BillCycleRow } from '@secretaria/shared';
+import { type BillCategory, type BillCycleRow, formatReferenceMonth } from '@secretaria/shared';
 import { extractReferenceMonthFromHint } from './receipt-parser.js';
 
 export const EXACT_MATCH_TOLERANCE_CENTS = 5; // R$ 0,05 tolerance
@@ -98,9 +98,8 @@ export function evaluateReceiptReconciliation(
  * Returns the current and previous reference months (`YYYY-MM`) for querying open bill cycles.
  */
 export function getCurrentAndPreviousReferenceMonths(now: Date = new Date()): [string, string] {
-  const year = now.getUTCFullYear();
-  const month = now.getUTCMonth() + 1; // 1..12
-  const current = `${year}-${String(month).padStart(2, '0')}`;
+  const current = formatReferenceMonth(now);
+  const [year, month] = current.split('-').map((n) => Number.parseInt(n, 10));
 
   const prevYear = month === 1 ? year - 1 : year;
   const prevMonth = month === 1 ? 12 : month - 1;

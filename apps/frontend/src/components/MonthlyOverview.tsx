@@ -29,6 +29,7 @@ import {
   type LiveCaptureRun,
   type ProviderMode,
   formatCentsToBrl,
+  toSaoPauloDate,
 } from '@secretaria/shared';
 import { DEMO_ALL_CYCLES, DEMO_MONTHLY_HISTORY } from '../lib/supabase.js';
 import { LiveCapturePanel } from './LiveCapturePanel.js';
@@ -73,7 +74,7 @@ const CATEGORY_LABEL: Record<BillCategory, string> = {
 
 function formatDateBr(iso?: string | null): string {
   if (!iso) return '';
-  const clean = iso.slice(0, 10);
+  const clean = toSaoPauloDate(iso) ?? '';
   if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) return iso;
   return clean.split('-').reverse().join('/');
 }

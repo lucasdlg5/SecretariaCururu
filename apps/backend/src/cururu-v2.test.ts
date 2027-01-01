@@ -22,6 +22,8 @@ import {
 import {
   CururuAgentService,
   WAKE_UP_OPENING_LINE,
+  serializeSnapshotContext,
+  serializeYearHistory,
 } from './services/cururu-agent.js';
 import {
   clearCachedPrimaryGroupChatId,
@@ -209,6 +211,33 @@ describe('Secretaria Cururu v2 — House Analyzer (50/50 Split & Anomalies)', ()
     );
     expect(missingRent).toBeDefined();
   });
+
+  it('computes overdue days using Brasília calendar date rather than UTC', () => {
+    const cycles: BillCycleRow[] = [
+      makeCycle({
+        id: 'rent-dec',
+        provider_id: 'prov-aluguel',
+        reference_month: '2026-12',
+        status: 'MANUAL_REQUIRED',
+        amount_cents: 130000,
+        due_date: '2026-12-30',
+      }),
+    ];
+
+    // 2027-01-01T00:30:00Z == 2026-12-31 21:30 BRT -> 1 day past 2026-12-30, not 2 days
+    const anomalies = analyzeHouseAnomalies(
+      MOCK_PROVIDERS,
+      cycles,
+      '2026-12',
+      new Date('2027-01-01T00:30:00Z')
+    );
+
+    const dueSoon = anomalies.find(
+      (a) => a.providerId === 'prov-aluguel' && a.kind === 'DUE_SOON'
+    );
+    expect(dueSoon).toBeDefined();
+    expect(dueSoon?.summary).toContain('venceu há 1 dia(s)');
+  });
 });
 
 describe('Secretaria Cururu v2 — CururuAgent Persona & Group Gate', () => {
@@ -259,6 +288,47 @@ describe('Secretaria Cururu v2 — CururuAgent Persona & Group Gate', () => {
       },
     ],
   };
+
+  it('gives Cururu a compact 12-month history, flags missing months, tags pago/aberto and uses Brasília dates', () => {
+    const luz = (month: string, cents: number, extra: Partial<BillCycleRow> = {}) =>
+      makeCycle({
+        id: `luz-${month}`,
+        provider_id: 'prov-luz',
+        reference_month: month,
+        status: 'PAID_RECONCILED',
+        amount_cents: cents,
+        ...extra,
+      });
+    const allCycles = [
+      luz('2026-05', 9025),
+      luz('2026-06', 26382),
+      luz('2026-07', 19391),
+      luz('2026-08', 19363),
+      luz('2026-11', 40045, { due_date: '2026-12-09', paid_at: '2026-12-11T01:17:00Z' }),
+      luz('2026-12', 52548, { status: 'PDF_CAPTURED', due_date: '2027-01-08' }),
+    ];
+    const historySnapshot = {
+      ...snapshot,
+      currentCycles: [allCycles[5]],
+      previousCycles: [allCycles[4]],
+      allCycles,
+    };
+    const history = serializeYearHistory(historySnapshot).join('\n');
+    expect(history).toContain('mai/26');
+    expect(history).toContain('ago/26');
+    expect(history).toContain('pago');
+    expect(history).toContain('aberto');
+    expect(history).toMatch(/sem registro: set\/26, out\/26/);
+
+    const context = serializeSnapshotContext(
+      historySnapshot,
+      null,
+      new Date('2027-01-01T00:30:00Z')
+    );
+    expect(context).toContain('Hoje (Brasília): 31/12/2026');
+    expect(context).toContain('pago em: 10/12/2026'); // 01:17 UTC on 11/12 = 22:17 on 10/12 in Brasília
+    expect(context).toContain('Histórico dos últimos 12 meses');
+  });
 
   it('triggers in groups only for mentions, replies, or bill-related keywords', () => {
     expect(

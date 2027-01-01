@@ -4,6 +4,7 @@ import {
   type BillCycleRow,
   type BillProviderRow,
   type TypedSupabaseClient,
+  HOUSE_TIME_ZONE,
   createSanitizedLogger,
   createServiceSupabaseClient,
   decryptSecretsMap,
@@ -194,7 +195,7 @@ export async function resolveWorkerTelegramChatIds(
 function formatLiveTimestamp(date: Date = new Date()): string {
   try {
     return date.toLocaleTimeString('pt-BR', {
-      timeZone: 'America/Sao_Paulo',
+      timeZone: HOUSE_TIME_ZONE,
       hour12: false,
       hour: '2-digit',
       minute: '2-digit',
@@ -287,16 +288,31 @@ export async function reconcileSingleProvider(
     return;
   }
 
+  // 1.5 Fetch historical cycles of this provider for due date & amount prediction
+  const { data: historicalCycles } = await supabase
+    .from('bill_cycles')
+    .select('reference_month, due_date, paid_at, amount_cents')
+    .eq('provider_id', provider.id)
+    .lt('reference_month', referenceMonth)
+    .order('reference_month', { ascending: false })
+    .limit(12);
+
+  const duePrediction = predictDueDateFromHistory({
+    targetReferenceMonth: referenceMonth,
+    historicalCycles: historicalCycles ?? [],
+    defaultDueDay: provider.due_day_default,
+    category: provider.category,
+  });
+
   let cycle: BillCycleRow;
   if (!existingCycle) {
-    const dueDayStr = String(provider.due_day_default).padStart(2, '0');
     const { data: inserted, error: insertErr } = await supabase
       .from('bill_cycles')
       .insert({
         provider_id: provider.id,
         reference_month: referenceMonth,
         status: 'RUNNING',
-        due_date: `${referenceMonth}-${dueDayStr}`,
+        due_date: duePrediction.predictedDueDate,
         attempt_count: 1,
         last_attempt_at: startedAt,
       })
@@ -314,21 +330,6 @@ export async function reconcileSingleProvider(
       last_attempt_at: startedAt,
     });
   }
-
-  // 1.5 Fetch historical cycles of this provider for due date & amount prediction
-  const { data: historicalCycles } = await supabase
-    .from('bill_cycles')
-    .select('reference_month, due_date, paid_at, amount_cents')
-    .eq('provider_id', provider.id)
-    .lt('reference_month', referenceMonth)
-    .order('reference_month', { ascending: false })
-    .limit(12);
-
-  const duePrediction = predictDueDateFromHistory({
-    targetReferenceMonth: referenceMonth,
-    historicalCycles: historicalCycles ?? [],
-    defaultDueDay: provider.due_day_default,
-  });
 
   // 2. Handle MANUAL_REMINDER mode (Condomínio, Aluguel, IPTU)
   if (provider.mode === 'MANUAL_REMINDER') {
