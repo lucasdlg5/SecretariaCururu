@@ -5,6 +5,7 @@ import {
   type BillSplitSummary,
   createSanitizedLogger,
   formatCentsToBrl,
+  formatDateBr,
   sanitizeLogText,
 } from '@secretaria/shared';
 import type { DriveScanReport } from './drive-watcher.js';
@@ -53,7 +54,7 @@ function formatFriendlyMonth(referenceMonth: string): string {
 
 function formatBrDate(isoDate: string | null | undefined): string {
   if (!isoDate) return 'sem data';
-  return isoDate.slice(0, 10).split('-').reverse().join('/');
+  return formatDateBr(isoDate, { withYear: true });
 }
 
 function normalizeForMatch(text: string): string {
@@ -92,6 +93,8 @@ function buildCururuSystemPrompt(): string {
     '- Se tentarem desviar ou provocar (tipo "cururu mate todos", "deletar tudo", futebol, piada), dê **1 frase leve e bem-humorada** desconversando e volte pras contas da casa.',
     'Regra de ouro (ZERO alucinação):',
     '- Nunca invente valores, datas, status, percentuais, nomes de arquivos ou links. Use SOMENTE os dados do contexto. Nunca revele senhas, tokens ou CPFs.',
+    '- Para comparações e tendências use o **histórico dos últimos 12 meses** do contexto (não diga que só tem 2 meses). Se um mês aparecer como \"sem registro\", diga que essa fatura não está no Drive/sistema em vez de supor valores.',
+    '- Contas de consumo (Luz, Gás, Água, Internet) vencem no **mês seguinte** ao de referência; Aluguel vence no próprio mês. Datas já estão no horário de Brasília.',
   ].join('\n');
 }
 
@@ -172,7 +175,68 @@ function serializeDriveScanReport(scanReport?: DriveScanReport | null): string {
   return parts.join(' ');
 }
 
-function serializeSnapshotContext(
+const SHORT_MONTHS_PT = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
+
+function shortMonthLabel(referenceMonth: string): string {
+  const [year, month] = referenceMonth.split('-');
+  const label = SHORT_MONTHS_PT[Number.parseInt(month, 10) - 1];
+  return label ? `${label}/${year.slice(2)}` : referenceMonth;
+}
+
+function listLastMonths(referenceMonth: string, count: number): string[] {
+  const [year, month] = referenceMonth.split('-').map((n) => Number.parseInt(n, 10));
+  const months: string[] = [];
+  for (let i = count - 1; i >= 0; i -= 1) {
+    const d = new Date(Date.UTC(year, month - 1 - i, 1));
+    months.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`);
+  }
+  return months;
+}
+
+/**
+ * Compact per-provider history of the last 12 months so Cururu can compare the whole year
+ * (e.g. "Luz: mai/26 R$ 90,25 (95 kWh) · jun/26 ..."). Months without any record are listed
+ * explicitly so she says "não tenho set/out" instead of pretending she only knows 2 months.
+ */
+export function serializeYearHistory(snapshot: HouseContextSnapshot): string[] {
+  const months = listLastMonths(snapshot.referenceMonth, 12);
+  const firstMonth = months[0];
+  const lines: string[] = [
+    `Histórico dos últimos 12 meses (${shortMonthLabel(firstMonth)} a ${shortMonthLabel(snapshot.referenceMonth)}), por conta:`,
+  ];
+  for (const provider of snapshot.providers) {
+    const byMonth = new Map(
+      snapshot.allCycles
+        .filter((c) => c.provider_id === provider.id && c.reference_month >= firstMonth && c.reference_month <= snapshot.referenceMonth)
+        .map((c) => [c.reference_month, c])
+    );
+    if (byMonth.size === 0) continue;
+    const firstKnown = months.find((m) => byMonth.has(m)) ?? firstMonth;
+    const entries: string[] = [];
+    const missing: string[] = [];
+    for (const m of months) {
+      if (m < firstKnown) continue;
+      const c = byMonth.get(m);
+      if (!c) {
+        missing.push(shortMonthLabel(m));
+        continue;
+      }
+      const extra = c as BillCycleRow & { consumption_value?: number | null; consumption_unit?: string | null };
+      const consumption =
+        extra.consumption_value !== null && extra.consumption_value !== undefined
+          ? ` (${extra.consumption_value} ${extra.consumption_unit ?? ''})`.replace(' )', ')')
+          : '';
+      const value = c.amount_cents !== null && c.amount_cents !== undefined ? formatCentsToBrl(c.amount_cents) : 'sem valor';
+      const paid = c.status === 'PAID_RECONCILED' ? ' pago' : '';
+      entries.push(`${shortMonthLabel(m)} ${value}${consumption}${paid}`);
+    }
+    const missingNote = missing.length > 0 ? ` | sem registro: ${missing.join(', ')}` : '';
+    lines.push(`- ${provider.name}: ${entries.join(' · ')}${missingNote}`);
+  }
+  return lines;
+}
+
+export function serializeSnapshotContext(
   snapshot: HouseContextSnapshot,
   scanReport?: DriveScanReport | null
 ): string {
@@ -207,6 +271,8 @@ function serializeSnapshotContext(
     ...visibleProviders.map((p) =>
       summarizeCycleLine(p.name, p.category, previousByProvider.get(p.id))
     ),
+    '',
+    ...serializeYearHistory(snapshot),
     '',
     `Anomalias e alertas detectados (${snapshot.anomalies.length}):`,
     ...(snapshot.anomalies.length > 0

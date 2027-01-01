@@ -8,6 +8,7 @@ import {
   formatReferenceMonth,
   isMissingColumnError,
   predictDueDateFromHistory,
+  formatDateBr,
   stripOptionalBiCycleFields,
 } from '@secretaria/shared';
 import type {
@@ -599,7 +600,7 @@ export function buildUnpaidAnalyzedBillsMessage(
 
   for (const item of sorted) {
     const formattedDue = item.dueDate
-      ? item.dueDate.split('-').reverse().join('/')
+      ? formatDateBr(item.dueDate, { withYear: true })
       : 'Data a definir';
     const formattedAmount = formatCentsToBrl(item.amountCents);
     const driveLink = item.invoiceDriveUrl
@@ -796,7 +797,7 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
 
       if (status === 'PAID_RECONCILED') {
         const paidDateStr = cycle?.paid_at
-          ? ` (${escapeTelegramHtml(cycle.paid_at.slice(5, 10).split('-').reverse().join('/'))})`
+          ? ` (${escapeTelegramHtml(formatDateBr(cycle.paid_at))})`
           : '';
         const receiptLink = cycle?.receipt_drive_url
           ? ` · <a href="${escapeTelegramHtml(cycle.receipt_drive_url)}">Recibo</a>`
@@ -953,7 +954,7 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
     for (const c of cycles) {
       const prov = (
         c as unknown as {
-          bill_providers?: { name: string; due_day_default?: number };
+          bill_providers?: { name: string; category?: string; due_day_default?: number };
         }
       ).bill_providers;
       const name = prov?.name ?? c.provider_id;
@@ -962,6 +963,7 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
         targetReferenceMonth: c.reference_month,
         historicalCycles: historyByProvider.get(c.provider_id) ?? [],
         defaultDueDay: prov?.due_day_default ?? 10,
+        category: prov?.category ?? null,
       });
 
       const isManual = c.status === 'MANUAL_REQUIRED';
@@ -969,7 +971,7 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
         ? prediction.predictedDueDate
         : (c.due_date ?? prediction.predictedDueDate);
       const shortDue = effectiveDue
-        ? effectiveDue.slice(5, 10).split('-').reverse().join('/')
+        ? formatDateBr(effectiveDue)
         : '';
       const shortMonth = formatFriendlyMonthLabel(c.reference_month)
         .split('/')[0]
@@ -1525,7 +1527,7 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
             ? (extracted.paidDate ?? extracted.dueDate)
             : (extracted.dueDate ?? extracted.paidDate);
         const dateSuffix = effectiveDate
-          ? ` (${effectiveDate.slice(5, 10).split('-').reverse().join('/')})`
+          ? ` (${formatDateBr(effectiveDate)})`
           : '';
         const storageLink =
           uploaded.storageProvider === 'GOOGLE_DRIVE'
@@ -1590,9 +1592,9 @@ export function createTelegramBot(deps: TelegramBotDependencies): Bot {
         detailBits.push(escapeTelegramHtml(extracted.beneficiaryHint));
       }
       if (extracted.paidDate) {
-        detailBits.push(`pago ${escapeTelegramHtml(extracted.paidDate.slice(5, 10).split('-').reverse().join('/'))}`);
+        detailBits.push(`pago ${escapeTelegramHtml(formatDateBr(extracted.paidDate))}`);
       } else if (extracted.dueDate) {
-        detailBits.push(`venc. ${escapeTelegramHtml(extracted.dueDate.slice(5, 10).split('-').reverse().join('/'))}`);
+        detailBits.push(`venc. ${escapeTelegramHtml(formatDateBr(extracted.dueDate))}`);
       }
       const detailsPart =
         detailBits.length > 0 ? ` (${detailBits.join(' • ')})` : '';
@@ -1720,7 +1722,7 @@ export async function sendCapturedInvoiceNotification(params: {
       ? params.chatIds
       : getSendableTelegramChatIds();
   const dueLabel = params.dueDate
-    ? params.dueDate.slice(5, 10).split('-').reverse().join('/')
+    ? formatDateBr(params.dueDate)
     : 'a definir';
   const caption = [
     `📄 Chegou a fatura de *${escapeTelegramMarkdown(params.providerName)}* (${params.referenceMonth})!`,

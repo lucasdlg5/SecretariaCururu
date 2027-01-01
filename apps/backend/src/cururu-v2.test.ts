@@ -22,6 +22,8 @@ import {
 import {
   CururuAgentService,
   WAKE_UP_OPENING_LINE,
+  serializeSnapshotContext,
+  serializeYearHistory,
 } from './services/cururu-agent.js';
 import {
   clearCachedPrimaryGroupChatId,
@@ -259,6 +261,27 @@ describe('Secretaria Cururu v2 — CururuAgent Persona & Group Gate', () => {
       },
     ],
   };
+
+  it('gives Cururu a compact 12-month history, flags missing months and uses Brasília dates', () => {
+    const luz = (month: string, cents: number, extra: Partial<BillCycleRow> = {}) =>
+      makeCycle({ id: `luz-${month}`, provider_id: 'prov-luz', reference_month: month, status: 'PAID_RECONCILED', amount_cents: cents, ...extra });
+    const allCycles = [
+      luz('2026-05', 9025),
+      luz('2026-06', 26382),
+      luz('2026-07', 19391),
+      luz('2026-08', 19363),
+      luz('2026-11', 40045, { due_date: '2026-12-09', paid_at: '2026-12-11T01:17:00Z' }),
+    ];
+    const historySnapshot = { ...snapshot, previousCycles: [allCycles[4]], allCycles };
+    const history = serializeYearHistory(historySnapshot).join('\n');
+    expect(history).toContain('mai/26');
+    expect(history).toContain('ago/26');
+    expect(history).toMatch(/sem registro: set\/26, out\/26, dez\/26/);
+
+    const context = serializeSnapshotContext(historySnapshot);
+    expect(context).toContain('pago em: 10/12/2026'); // 01:17 UTC on 11/12 = 22:17 on 10/12 in Brasília
+    expect(context).toContain('Histórico dos últimos 12 meses');
+  });
 
   it('triggers in groups only for mentions, replies, or bill-related keywords', () => {
     expect(

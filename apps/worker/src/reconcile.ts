@@ -328,6 +328,7 @@ export async function reconcileSingleProvider(
     targetReferenceMonth: referenceMonth,
     historicalCycles: historicalCycles ?? [],
     defaultDueDay: provider.due_day_default,
+    category: provider.category,
   });
 
   // 2. Handle MANUAL_REMINDER mode (Condomínio, Aluguel, IPTU)

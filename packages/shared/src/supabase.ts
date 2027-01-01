@@ -254,6 +254,59 @@ export function parseBrlToCents(raw: string): number | null {
   return Math.round(parsed * 100);
 }
 
+export const HOUSE_TIME_ZONE = 'America/Sao_Paulo';
+
+/**
+ * Returns the calendar date (YYYY-MM-DD) in America/Sao_Paulo for a date or ISO timestamp.
+ * Plain `YYYY-MM-DD` dates are returned untouched (they are already calendar dates);
+ * full timestamps (stored in UTC) are converted, so `2026-12-11T01:17:00Z` -> `2026-12-10`.
+ */
+export function toSaoPauloDate(value: string | null | undefined): string | null {
+  if (!value) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return value.slice(0, 10);
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: HOUSE_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(parsed);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
+
+/**
+ * Formats a date/timestamp as `DD/MM` (or `DD/MM/AAAA` with `withYear`) in Sao Paulo time.
+ * With `withTime`, timestamps also show `HH:mm` (e.g. `10/12 22:15`).
+ */
+export function formatDateBr(
+  value: string | null | undefined,
+  options: { withYear?: boolean; withTime?: boolean } = {}
+): string {
+  const day = toSaoPauloDate(value);
+  if (!day || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return '--';
+  const [y, m, d] = day.split('-');
+  let out = options.withYear ? `${d}/${m}/${y}` : `${d}/${m}`;
+  if (options.withTime && value && !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    const time = new Intl.DateTimeFormat('pt-BR', {
+      timeZone: HOUSE_TIME_ZONE,
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(new Date(value));
+    out += ` ${time}`;
+  }
+  return out;
+}
+
+/** Categories billed after consumption: fatura of month M is due in month M+1. */
+export const POST_PAID_CATEGORIES = ['LUZ', 'GAS', 'AGUA', 'INTERNET'] as const;
+
+export function isPostPaidCategory(category: string | null | undefined): boolean {
+  return !!category && (POST_PAID_CATEGORIES as readonly string[]).includes(category);
+}
+
 /**
  * Formats integer cents (e.g., 24590) to Brazilian Real string ("R$ 245,90").
  */
@@ -297,30 +350,47 @@ export function predictDueDateFromHistory(params: {
   targetReferenceMonth: string; // YYYY-MM
   historicalCycles: HistoricalCycleDueInput[];
   defaultDueDay?: number;
+  /** Provider category. When known it fixes the month offset (post-paid => M+1, others => M). */
+  category?: string | null;
 }): DueDatePredictionResult {
-  const { targetReferenceMonth, historicalCycles, defaultDueDay = 10 } = params;
+  const { targetReferenceMonth, historicalCycles, defaultDueDay = 10, category } = params;
+  const categoryOffset: number | null = category
+    ? isPostPaidCategory(category)
+      ? 1
+      : 0
+    : null;
 
-  const validSamples = historicalCycles
+  const allSamples = historicalCycles
     .filter((c) => c.reference_month < targetReferenceMonth && (c.due_date || c.paid_at))
     .sort((a, b) => b.reference_month.localeCompare(a.reference_month));
+  // Real due dates beat payment dates (people pay late/early); only fall back to paid_at when needed.
+  const withDueDate = allSamples.filter((c) => !!c.due_date);
+  const validSamples = withDueDate.length > 0 ? withDueDate : allSamples;
 
   const [refYearStr, refMonthStr] = targetReferenceMonth.split('-');
   const refYear = Number.parseInt(refYearStr, 10);
   const refMonth = Number.parseInt(refMonthStr, 10);
 
-  if (validSamples.length === 0) {
-    const maxDay = new Date(Date.UTC(refYear, refMonth, 0)).getUTCDate();
+  const buildFallback = (explanationPrefix: string): DueDatePredictionResult => {
+    const offset = categoryOffset ?? 0;
+    const target = new Date(Date.UTC(refYear, refMonth - 1 + offset, 1));
+    const tYear = target.getUTCFullYear();
+    const tMonth = target.getUTCMonth() + 1;
+    const maxDay = new Date(Date.UTC(tYear, tMonth, 0)).getUTCDate();
     const clampedDay = Math.min(defaultDueDay, maxDay);
-    const predictedDueDate = `${targetReferenceMonth}-${String(clampedDay).padStart(2, '0')}`;
     return {
-      predictedDueDate,
+      predictedDueDate: `${tYear}-${String(tMonth).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`,
       predictedDay: clampedDay,
-      monthOffset: 0,
+      monthOffset: offset,
       predictedAmountCents: null,
       confidence: 'DEFAULT_FALLBACK',
       sampleSize: 0,
-      explanation: `Baseado no dia padrão do provedor (dia ${clampedDay})`,
+      explanation: `${explanationPrefix} (dia ${clampedDay}${offset === 1 ? ' do mês seguinte' : ''})`,
     };
+  };
+
+  if (validSamples.length === 0) {
+    return buildFallback('Baseado no dia padrão do provedor');
   }
 
   // Extract day of month and month offset from each historical sample
@@ -332,7 +402,7 @@ export function predictDueDateFromHistory(params: {
   }> = [];
 
   validSamples.forEach((sample, idx) => {
-    const rawDate = sample.due_date ?? sample.paid_at?.slice(0, 10);
+    const rawDate = sample.due_date ?? toSaoPauloDate(sample.paid_at);
     if (!rawDate || !/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) return;
 
     const [dYear, dMonth, dDay] = rawDate.split('-').map((n) => Number.parseInt(n, 10));
@@ -354,17 +424,7 @@ export function predictDueDateFromHistory(params: {
   });
 
   if (extracted.length === 0) {
-    const maxDay = new Date(Date.UTC(refYear, refMonth, 0)).getUTCDate();
-    const clampedDay = Math.min(defaultDueDay, maxDay);
-    return {
-      predictedDueDate: `${targetReferenceMonth}-${String(clampedDay).padStart(2, '0')}`,
-      predictedDay: clampedDay,
-      monthOffset: 0,
-      predictedAmountCents: null,
-      confidence: 'DEFAULT_FALLBACK',
-      sampleSize: 0,
-      explanation: `Baseado no dia padrão (dia ${clampedDay})`,
-    };
+    return buildFallback('Baseado no dia padrão');
   }
 
   // Weighted mode for day-of-month
@@ -390,7 +450,7 @@ export function predictDueDateFromHistory(params: {
     }
   }
 
-  const monthOffset = offsetScore1 > offsetScore0 ? 1 : 0;
+  const monthOffset = categoryOffset ?? (offsetScore1 > offsetScore0 ? 1 : 0);
 
   // Compute target year & month applying offset
   const targetDateObj = new Date(Date.UTC(refYear, refMonth - 1 + monthOffset, 1));

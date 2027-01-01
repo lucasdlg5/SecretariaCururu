@@ -6,6 +6,7 @@ import {
   type BillProviderRow,
   type BillSplitSummary,
   type TypedSupabaseClient,
+  formatDateBr,
   formatReferenceMonth,
 } from '@secretaria/shared';
 
@@ -57,7 +58,7 @@ function computeMedian(values: number[]): number | null {
 }
 
 function formatBrDate(isoDate: string): string {
-  return isoDate.slice(0, 10).split('-').reverse().join('/');
+  return formatDateBr(isoDate, { withYear: true });
 }
 
 function formatBrlPlain(cents: number): string {
